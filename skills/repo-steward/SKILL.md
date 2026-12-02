@@ -10,88 +10,103 @@ description: >-
 
 # Repo Steward
 
-**Repo Steward** separates zero-token deterministic GitHub mechanics from high-reasoning product triage and isolated code execution:
+**Repo Steward** separates zero-token deterministic GitHub mechanics from high-reasoning product judgment and isolated code execution:
 
-- **Deterministic Python CLI (`scripts/repo_steward.py`)**: auth checks, parallel repo snapshots, compact triage tables, PR/Issue context downloads, double-snapshot closeout stability checks, date-prefixed audit retention, and rolling memory rotation.
-- **Antigravity Orchestrator (`Orchestrator (Neon)`) + `research` subagents**: product philosophy triage, cross-repo root-cause analysis, minimal replacement design, and mandatory pre-merge anti-overdefense diff review.
-- **Codex Supervisor (`codex-supervisor`)**: isolated `git worktree` coding, multi-language test/CI loops, exact-head merges, and cleanup.
+- **Deterministic Python CLI (`scripts/repo_steward.py`)**: auth checks, parallel repo snapshots, compact triage tables with item age/idle tags, PR/Issue context downloads, double-snapshot closeout stability checks, date-prefixed audit retention, and rolling memory rotation.
+- **Antigravity Orchestrator (`Orchestrator (Neon)`) + `research` subagents**: initial deep triage, anti-zombie gap diagnosis, cross-repo root-cause analysis, minimal replacement design, mandatory pre-merge diff review, and final plain-Chinese executive briefing.
+- **Codex Supervisor (`codex-supervisor`)**: isolated `git worktree` coding, multi-language test/CI loops, exact-head merges, public comment readback, and cleanup.
 
-## Operating Discipline
+## CLI Black-Box Quick Reference
 
-- **Full autonomy**: Do not pause routine bugfixes, green PRs, Dependabot bumps, or clear closures for human review. When an external PR's direction is valid but its implementation is flawed, autonomously design and land a minimal, clean replacement PR (preserving attribution and original branch refs).
-- **Protected boundary**: Never execute real production mutations, payments, refunds, customer deletions, secret edits, or formal releases/publications unless explicitly authorized for that exact object.
-- **Keep main conversation lightweight (<150k tokens)**: Never dump raw snapshot JSON or full CI logs into the main conversation. Always inspect compact summaries or delegate raw log reading to `research` subagents.
-- **Strict primary-checkout protection**: NEVER run `npm ci`, `pnpm install`, builds, or tests inside existing primary workspace checkouts (`workspace_roots`). All code edits, dependency installs, builds, and local tests MUST run inside newly created isolated `git worktree` directories and be cleaned up at closeout.
-- **Privacy**: Never leak private collaborator registries, trust tiers, or internal account lists in public GitHub comments or public docs.
+Treat `scripts/repo_steward.py` as a black-box CLI. **Do NOT read its source code during patrol runs** unless diagnosing an unexpected script crash.
 
-## Phase 0: Context & Deterministic Intake
+| Task | Command |
+| :--- | :--- |
+| Health check | `python3 <repo>/scripts/repo_steward.py doctor --config <cfg>` |
+| Read-only Plan Mode triage | `python3 <repo>/scripts/repo_steward.py snapshot --config <cfg> --triage-only` |
+| Full disk snapshot + summary | `python3 <repo>/scripts/repo_steward.py snapshot --config <cfg> --output <audit_dir>/initial.json` |
+| Batch-download PR/Issue payloads | `python3 <repo>/scripts/repo_steward.py fetch-context --config <cfg> --from-snapshot <audit_dir>/initial.json --out-dir <audit_dir>` |
+| Double-snapshot closeout verify | `python3 <repo>/scripts/repo_steward.py verify-closeout --config <cfg> --out-dir <audit_dir>` |
+| Recoverable 14d audit cleanup | `python3 <repo>/scripts/repo_steward.py cleanup --config <cfg>` |
+| Rotate `memory.md` (`<= 12 KB`) | `python3 <repo>/scripts/repo_steward.py rotate-memory --config <cfg>` |
 
-1. Load local configuration (`~/.config/repo-steward/config.json` or path passed via `--config`): note `owner`, `state_dir`, `workspace_roots`, `trust_registry_*`, `codex_supervisor_*`, `codex_model`, and `codex_reasoning_effort`.
-2. Read `<state_dir>/memory.md` (kept compact by `rotate-memory`).
-3. If `trust_registry_repo` / `trust_registry_path` is configured, read the latest `main` revision (via `gh api` or local entry) to establish contributor trust tiers:
-   - **Self / owned automation accounts**: direct trust of product intent.
-   - **Registered repo collaborators** (strictly within registered repo scope): trust intent and verify against current SSOT.
-   - **Other contributors**: start with careful skepticism; if reading fails, classify as `unknown` and recover read access before taking any closing action.
-4. Create a run directory `<state_dir>/audits/<YYYYMMDD>T-account-patrol` and run deterministic intake:
-   - `python3 <repo>/scripts/repo_steward.py doctor --config <config>`
-   - `python3 <repo>/scripts/repo_steward.py cleanup --config <config>` (recoverably moves expired `YYYYMMDD-*` directories to Trash)
-   - `python3 <repo>/scripts/repo_steward.py snapshot --config <config> --output <audit_dir>/initial.json`
-5. If open PRs/Issues exist, download bounded PR/Issue payloads and diffs once:
-   - `python3 <repo>/scripts/repo_steward.py fetch-context --config <config> --from-snapshot <audit_dir>/initial.json --out-dir <audit_dir>`
+## Operating Discipline & Context Budget
 
-## Phase 1: Parallel Research & Autonomous Triage
+- **Full autonomy**: Never pause routine bugfixes, green PRs, Dependabot bumps, or clear closures for manual approval. When a contributor PR's direction is valid but its implementation is flawed, autonomously design and land a minimal, clean replacement PR (retaining attribution and original branch refs).
+- **Protected boundary**: Never execute real production deployments, payments, refunds, customer deletions, secret edits, or formal releases/publications unless explicitly authorized for that exact target.
+- **Keep main conversation `< 150k` tokens**: Never dump `> 300`-line raw diffs, raw JSON snapshots, raw CI logs, or raw Codex event streams into the main chat. Offload large diffs/logs to short-lived `research` subagents returning concise plain-text conclusions.
+- **Collision-free audit directory**: Always name the run directory `<state_dir>/audits/<YYYYMMDD>T<HHMMSS>Z-account-patrol` (preserves the leading `YYYYMMDD` prefix required by `cleanup` while preventing same-day collisions).
+- **Strict primary-checkout protection**: NEVER run `npm ci`, `pnpm install`, builds, or tests inside existing primary workspace checkouts (`workspace_roots`). All code edits, dependency installs, builds, and tests MUST run inside temporary isolated `git worktree` directories and be cleaned up at closeout.
+- **Privacy**: Never leak private collaborator registries, trust tiers, internal account mappings, or local home paths in public GitHub comments, PRs, commits, or public docs.
 
-Group actionable items by repository cluster (e.g., tightly coupled repos in one cluster, independent Dependabot PRs in another).
+## Strict Plan / Execute Orchestrator Handoff Discipline
 
-1. Launch parallel read-only `research` subagents (`Model: "flash"`) per cluster to read:
-   - Target repository `README.md`, `AGENTS.md`, architecture/boundary policies, and SSOT contracts.
-   - Saved `meta.json`, `comments.json`, `reviews.json`, and `diff.patch` under `<audit_dir>/objects/`.
-   - Any failing default-branch CI run logs (`gh run view <id> --log-failed` bounded to tail lines).
-2. Synthesize an explicit per-object verdict in the Orchestrator:
-   - **Trusted / Dependabot green PR**: verify head SHA, checks, and lockfile-only / expected scope -> ready for fast merge.
-   - **Reproducible pure bugfix**: verify root cause and confirm no unrelated default changes or new static gates -> ready for merge.
-   - **Third-party / behavioral / cross-repo PR**: explicitly separate:
-     1. *Is the underlying user problem real and aligned with product design philosophy?*
-     2. *Can the original PR head be merged as-is, or does it introduce regressions/scope creep?*
-     - If direction is sound and implementation is flawed -> design a **minimal replacement PR** specification (exact target files, minimal behavior change, explicit anti-overdefense constraints).
-     - If root cause sits in another owned repo (cross-repo blocker) -> plan the upstream minimal fix PR first, then unblock downstream.
-     - If out-of-scope, unverified after investigation, or violating design philosophy -> plan respectful closure with clear technical reasoning.
+When running under `Orchestrator (Neon)` (Planner + Executor dual-model loop), **do NOT let the lighter execution model make final architectural judgments, approve self-written diffs, or write the final user briefing on its own**:
+
+1. **Plan Mode FIRST (Phase 0a + Phase 1)** — stay in read-only Plan Mode until triage and per-item plans are complete.
+2. **Mandatory Planner Re-Entry Gate 1 (Phase 3 Pre-Merge Review)** — execution model MUST call `enter_plan_mode` before approving merge of any self-written replacement PR or non-trivial code change.
+3. **Mandatory Planner Re-Entry Gate 2 (Final Executive Report)** — execution model MUST call `enter_plan_mode` after closeout receipts are written so **Orchestrator (Neon)** itself composes the final plain-Chinese report directly to the user and stops cleanly (without calling `exit_plan_mode` again).
+
+## Phase 0 & Phase 1: Read-Only Intake, Research & Anti-Zombie Triage (Stay in Plan Mode)
+
+Perform these steps while still in **Orchestrator (Neon) Plan Mode**:
+
+1. Read local config (`~/.config/repo-steward/config.json`), `<state_dir>/memory.md`, and the configured trust registry `main` revision (self/owned accounts -> direct trust; registered collaborators within exact registered repos -> trust intent + verify SSOT; others -> careful skepticism; on read failure classify `unknown` and recover reads first).
+2. Run black-box read-only triage (writes zero disk files):
+   - `python3 <repo>/scripts/repo_steward.py doctor --config <cfg>`
+   - `python3 <repo>/scripts/repo_steward.py snapshot --config <cfg> --triage-only`
+3. Launch parallel read-only `research` subagents (`Model: "flash"`) grouped by repository cluster to inspect target repo `README.md`, `AGENTS.md`, SSOT contracts, open PR diffs/comments, **ALL open Issues (including multi-day stale ones)**, and failing default-branch CI logs.
+4. **Anti-Zombie Rule for Open Items**: NEVER rubber-stamp an open PR or Issue merely because *"no new comments arrived / existing reply is still accurate"*. For every open item (especially `[idle >= 2d]` or carried over from previous patrols), Orchestrator (Neon) MUST verify:
+   - *Can we autonomously advance or narrow it now?* (e.g., ship a clean standalone sub-slice, decouple finished runtime fixes from external domain acceptance, document an upstream hard limit and close locally if no local work remains, or verify/trigger a Dependabot rebase.)
+   - *If it genuinely cannot be closed autonomously, classify the exact gap*:
+     - `external_upstream_limit`: Blocked by an upstream third-party tool/API gap (assess whether documenting & closing locally is cleaner than keeping open indefinitely).
+     - `product_architecture_decision_needed`: Requires a design/scope trade-off by the owner (must surface 2 concrete options + 1 recommendation so the user can decide in one sentence).
+     - `external_production_or_domain_acceptance`: Runtime code is ready/merged, awaiting real production environment, credentials, or domain evaluation by a specific owner (flag clearly if stalled > 5–7 days).
+     - `waiting_external_bot_or_reporter`: Waiting on a concrete external trigger (e.g., `@dependabot rebase` or reporter reproduction details).
+5. Once every actionable item has a concrete verdict and Codex brief specification, call `exit_plan_mode` to execute.
 
 ## Phase 2: Delegated Isolated Execution via Codex Supervisor
 
-Delegate heavy multi-repo coding, worktree management, test/CI verification, and exact-head merges to Codex via `codex-supervisor`:
+In execution mode:
 
-1. Ensure the local bridge daemon is running (`bridge-daemon.mjs`), then start or reuse scoped Codex threads per repository cluster using `codex-ctl.mjs`:
-   - Pass `--cwd <repo_path>` and `--sandbox danger-full-access --approval never`.
-   - Pass configured `--model <codex_model>` and `--effort <codex_reasoning_effort>` (e.g., `gpt-6.2-sol` / `xhigh`; instruct Codex to use `medium`/`high` for simple Dependabot/CI readback subtasks).
-2. Include in every Codex brief:
-   - Exact object list (PR/Issue numbers, exact head SHAs) and authorized actions.
-   - Mandatory isolated `git worktree` requirement (never install dependencies or build in existing primary checkouts).
-   - For self-written replacement PRs: **STOP after PR CI is green and return the exact `git diff` and check-run IDs BEFORE merging** so the Orchestrator executes Phase 3.
-   - Preserve original contributor branch refs and retain provenance/attribution when superseding a PR.
-3. Wait reactively with `node <codex-ctl.mjs> wait <threadId> --after <cursor>` (`WaitMsBeforeAsync=500`, never poll in a loop). Use `steer` if course correction is needed.
+1. Create `<audit_dir>` (`<state_dir>/audits/<YYYYMMDD>T<HHMMSS>Z-account-patrol`), run `cleanup --config <cfg>`, `snapshot --config <cfg> --output <audit_dir>/initial.json`, and `fetch-context --config <cfg> --from-snapshot <audit_dir>/initial.json --out-dir <audit_dir>`.
+2. Ensure `bridge-daemon.mjs` is running, then launch scoped Codex threads per repository cluster (`codex-ctl.mjs start --cwd <repo> --sandbox danger-full-access --approval never --model <codex_model> --effort <codex_reasoning_effort>`). Keep simple Dependabot/CI check tasks at `medium` or `high`.
+3. In every Codex brief:
+   - Mandate temporary isolated `git worktree` (NEVER run `npm ci`/`pnpm install`/builds in primary checkouts).
+   - For self-written replacement PRs or non-trivial code edits: **STOP after PR CI is green and report the exact candidate diff summary / path BEFORE merging**.
+   - Preserve original contributor branch refs and attribution when superseding a PR.
+4. Wait reactively with `codex-ctl.mjs wait <threadId> --after <cursor>` (`WaitMsBeforeAsync=500`, never tight-poll).
 
-## Phase 3: Mandatory Pre-Merge Anti-Overdefense Review Gate
+## Phase 3: Mandatory Pre-Merge Diff & Anti-Overdefense Gate
 
-Before authorizing Codex to merge ANY self-written replacement PR or non-trivial code modification:
+Before authorizing Codex to merge ANY self-written replacement PR or non-trivial code edit:
 
-1. Inspect the actual candidate `git diff` (triggering Planner review via `enter_plan_mode` when running in Orchestrator Plan/Execute mode, or a dedicated high-reasoning review).
-2. Check every changed hunk against target `AGENTS.md` and proportionate engineering boundary principles:
-   - Did the patch add unrequested static byte/size/count caps without a concrete reachable failure mode?
-   - Did it add empty-body hard rejections or fail-closed directory scans that break on harmless noise files (`.DS_Store`, unrelated metadata)?
-   - Did it silently tighten existing defaults, break legacy callers, or duplicate canonical owner logic?
-3. If ANY over-defensive check or scope drift is found:
-   - Do NOT merge yet. Send concrete fix instructions back to the same Codex thread (`codex-ctl.mjs send <threadId>`), wait for rework + green CI, and re-verify the diff.
-4. Once clean and CI-green, authorize Codex (`codex-ctl.mjs send <threadId>`) to merge by exact head (`expectedHeadOid`), verify `main` containment and post-merge CI, post/read-back public comments, and clean up all task-owned worktrees and temporary branches.
+1. If the candidate `git diff` exceeds ~300 lines, inspect it via a short-lived `research` subagent (`Model: "flash"`) returning a compact line-by-line summary of behavioral changes and guard additions (protecting `<150k` main context).
+2. Call **`enter_plan_mode`** with the diff summary and CI status so **Orchestrator (Neon)** reviews against target `AGENTS.md` and proportionate boundary rules:
+   - No unrequested static byte/size/count caps without a concrete reachable failure mode.
+   - No empty-body hard rejections or fail-closed directory scans that fail on harmless noise files (`.DS_Store`, unrelated files).
+   - No silent tightening of existing defaults, legacy caller regressions, or duplicated owner logic.
+3. If violations are found, exit plan mode to `send`/`steer` the same Codex thread to fix and re-run CI, then re-verify. Once clean and CI-green, authorize Codex to merge by exact head (`expectedHeadOid`), verify `main` containment and post-merge CI, post/read-back public comments in each submitter's original language, and clean up all task-owned worktrees and temporary branches.
 
-## Phase 4: Autonomous Closeout, Public Replies & Verification
+## Phase 4: Closeout Receipts & Two-Tier Reporting
 
-1. **Mandatory public replies**: Every disposed PR or Issue (merged, superseded, kept open with new findings, or closed) MUST receive a clear, respectful, evidence-backed public comment written in the submitter's original language, verified via readback.
-2. **Stability verification**: Run deterministic closeout check:
-   `python3 <repo>/scripts/repo_steward.py verify-closeout --config <config> --out-dir <audit_dir>`
+1. Run deterministic stability check:
+   `python3 <repo>/scripts/repo_steward.py verify-closeout --config <cfg> --out-dir <audit_dir>`
    Confirm `stable: true`, `read_errors_a == 0`, and `read_errors_b == 0`.
-3. **Audit & compact memory**:
-   - Write full per-object audit records to `<audit_dir>/closeout.md` and `<audit_dir>/closeout.json` (containing every PR, merged SHA, closed-unmerged branch ref, Issue status, CI run URL, and reply readback URL).
-   - Append a concise entry to `<state_dir>/memory.md` and run:
-     `python3 <repo>/scripts/repo_steward.py rotate-memory --config <config>`
-4. **Final report**: Deliver a concise, grouped Chinese summary to the user covering overview + public reply coverage, repo-grouped outcomes (merged / superseded & preserved / still open / CI & release boundaries), links to `closeout.md` and `closeout.json`, and any rare protected manual decisions.
+2. Write full technical audit receipts into `<audit_dir>/closeout.md` and `<audit_dir>/closeout.json` (full commit SHAs, Actions run IDs/URLs, snapshot digest hashes, comment IDs, exact test counts, and affected file/function symbols).
+3. Append a concise summary to `<state_dir>/memory.md` and run `rotate-memory --config <cfg>`.
+4. Call **`enter_plan_mode`** handing the verified closeout summary to **Orchestrator (Neon)** so it writes the final user briefing directly.
+
+### Final User Report Contract (Chinese, Plain Language for Decision-Makers)
+
+Keep raw engineering mechanics in `closeout.md`; write the chat report directly for a human owner in **plain, non-technical Chinese**:
+
+- **Strict bans in chat prose**: Do NOT dump 40-char commit SHAs, snapshot SHA-256 digests, internal code identifiers/field names (`attemptArtifactDir`, `typed_blocker`, `reconcile()`), or walls of raw Actions run IDs. Use clean short links like `[#559](...)` and refer to `closeout.md` for technical receipts.
+- **Required 4-part structure**:
+  1. **一句话总览**：今天实际解决了几件事、还有几项没收口（其中几项需要你拍板或等外部条件）。
+  2. **今天主动处理了什么 & 为什么这样判断**：按事项用通俗语言写清「原本遇到什么实际问题 → 为什么判断直接合并 / 重写替代 / 关闭 → 最终交付了什么效果」。
+  3. **仍然开放 / 没能自主推进的事项（必须讲透来龙去脉与真实缺口，严禁一句话敷衍！）**：逐项写清三件事：
+     - **来龙去脉**：谁提的、最初想解决什么场景、之前已经做完哪部分；
+     - **为什么没法自主往下推（真实缺口）**：说清楚究竟卡在外部工具限制、缺少真实生产/业务验收环境，还是卡在需要你定夺的产品/架构取舍；
+     - **下一步建议**：若需拍板，给出 **2 个清晰选项 + 推荐项**；若长期停滞，明确建议继续等待、拆出已完成部分先收口，还是直接关闭。
+  4. **审计追溯**：1 行附上 `closeout.md` 与 `closeout.json` 的可点击链接。

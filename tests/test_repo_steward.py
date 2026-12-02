@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """Offline unit tests for Repo Steward deterministic CLI."""
 
-from datetime import date
+from contextlib import redirect_stdout
+from datetime import date, datetime, timezone
+import io
 import json
 from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import repo_steward as rs  # noqa: E402
@@ -70,17 +73,85 @@ class RepoStewardTests(unittest.TestCase):
                     "archived": False,
                     "latest_default_runs": [{"workflowName": "CI", "status": "completed", "conclusion": "failure", "databaseId": 99}],
                     "open_prs": [
-                        {"number": 42, "author": "dependabot[bot]", "is_dependabot": True, "draft": False, "title": "Bump foo"}
+                        {
+                            "number": 42,
+                            "author": "dependabot[bot]",
+                            "is_dependabot": True,
+                            "draft": False,
+                            "created_at": "2026-11-30T00:00:00Z",
+                            "updated_at": "2026-12-01T00:00:00Z",
+                            "title": "Bump foo",
+                        }
                     ],
-                    "open_issues": [],
+                    "open_issues": [
+                        {
+                            "number": 10,
+                            "author": "contrib-a",
+                            "created_at": "2026-11-25T00:00:00Z",
+                            "updated_at": "2026-11-27T00:00:00Z",
+                            "title": "Stale runtime question",
+                        }
+                    ],
                 },
             ],
         }
-        out = rs.format_triage_summary(snap)
+        out = rs.format_triage_summary(snap, now_utc=datetime(2026, 12, 2, 0, 0, tzinfo=timezone.utc))
         self.assertNotIn("quiet-repo", out)
         self.assertIn("busy-repo", out)
-        self.assertIn("PR #42 [dependabot]", out)
+        self.assertIn("PR #42 [dependabot, age 2d, idle 1d]", out)
+        self.assertIn("Issue #10 [age 7d, idle 5d]", out)
         self.assertIn("CI CI (completed/failure): 99", out)
+
+    def test_snapshot_triage_only_prints_summary_without_writing_file(self) -> None:
+        fake_snap = {
+            "schema": rs.SNAPSHOT_SCHEMA,
+            "observed_at": "2026-12-02T00:00:00Z",
+            "owner": "example-owner",
+            "auth": {"valid": True},
+            "summary": {
+                "repositories": 1,
+                "active_repositories": 1,
+                "open_prs": 0,
+                "open_issues": 1,
+                "read_errors": 0,
+            },
+            "repositories": [
+                {
+                    "name": "example-owner/app-a",
+                    "archived": False,
+                    "latest_default_runs": [],
+                    "open_prs": [],
+                    "open_issues": [
+                        {
+                            "number": 7,
+                            "author": "reporter",
+                            "created_at": "2026-11-28T00:00:00Z",
+                            "updated_at": "2026-11-30T00:00:00Z",
+                            "title": "Needs attention",
+                        }
+                    ],
+                }
+            ],
+            "read_errors": [],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            out_path = Path(tmp) / "should-not-exist.json"
+            buf = io.StringIO()
+            with mock.patch.object(rs, "build_snapshot", return_value=(fake_snap, 0)), redirect_stdout(buf):
+                rc = rs.main(
+                    [
+                        "snapshot",
+                        "--owner",
+                        "example-owner",
+                        "--output",
+                        str(out_path),
+                        "--triage-only",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            self.assertFalse(out_path.exists())
+            printed = buf.getvalue()
+            self.assertIn("Issue #7 [age 4d, idle 2d]", printed)
 
     def test_cleanup_audits_moves_all_expired_prefixes_collision_safely(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

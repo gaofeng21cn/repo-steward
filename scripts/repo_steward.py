@@ -482,8 +482,39 @@ def build_snapshot(
     return snapshot, 3 if snapshot["read_errors"] else 0
 
 
-def format_triage_summary(snapshot: dict[str, Any], *, max_lines: int = 55) -> str:
+def parse_iso_utc(raw: object) -> datetime | None:
+    """Parse an ISO-8601 UTC timestamp string into an aware datetime."""
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    val = raw.strip()
+    if val.endswith("Z"):
+        val = val[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(val)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def age_idle_tag(created_at: object, updated_at: object, now_dt: datetime) -> str:
+    """Format concise age and idle day counters for an open PR or Issue."""
+    parts: list[str] = []
+    created = parse_iso_utc(created_at)
+    updated = parse_iso_utc(updated_at)
+    if created is not None:
+        parts.append(f"age {max(0, (now_dt - created).days)}d")
+    if updated is not None:
+        parts.append(f"idle {max(0, (now_dt - updated).days)}d")
+    return ", ".join(parts)
+
+
+def format_triage_summary(
+    snapshot: dict[str, Any], *, max_lines: int = 60, now_utc: datetime | None = None
+) -> str:
     """Render a compact stdout summary filtering out zero-noise repositories."""
+    ref_now = now_utc or parse_iso_utc(snapshot.get("observed_at")) or datetime.now(timezone.utc)
     s = snapshot.get("summary") or {}
     lines = [
         (
@@ -509,18 +540,23 @@ def format_triage_summary(snapshot: dict[str, Any], *, max_lines: int = 55) -> s
         short_name = str(repo.get("name") or "")
         actionable.append(f"- {short_name} (prs={len(prs)}, issues={len(issues)}, non_green_default_runs={len(failing_runs)})")
         for pr in prs:
-            tags = []
+            tags: list[str] = []
             if pr.get("is_dependabot"):
                 tags.append("dependabot")
             if pr.get("draft"):
                 tags.append("draft")
-            tag_str = f"[{','.join(tags)}] " if tags else ""
+            age_tag = age_idle_tag(pr.get("created_at"), pr.get("updated_at"), ref_now)
+            if age_tag:
+                tags.append(age_tag)
+            tag_str = f"[{', '.join(tags)}] " if tags else ""
             actionable.append(
                 f"  PR #{pr.get('number')} {tag_str}by {pr.get('author')}: {str(pr.get('title') or '')[:80]}"
             )
         for iss in issues:
+            age_tag = age_idle_tag(iss.get("created_at"), iss.get("updated_at"), ref_now)
+            tag_str = f"[{age_tag}] " if age_tag else ""
             actionable.append(
-                f"  Issue #{iss.get('number')} by {iss.get('author')}: {str(iss.get('title') or '')[:80]}"
+                f"  Issue #{iss.get('number')} {tag_str}by {iss.get('author')}: {str(iss.get('title') or '')[:80]}"
             )
         for run in failing_runs:
             actionable.append(
@@ -905,6 +941,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_snap.add_argument("--auth-attempts", type=int, default=3, choices=(1, 2, 3))
     p_snap.add_argument("--workers", type=int)
     p_snap.add_argument("--output", default="-")
+    p_snap.add_argument(
+        "--triage-only",
+        action="store_true",
+        help="Print compact triage summary to stdout in memory without writing any file",
+    )
 
     p_fetch = sub.add_parser("fetch-context", help="save PR/Issue metadata, comments, reviews, and bounded diff")
     add_common(p_fetch)
@@ -977,9 +1018,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         probe_repo = args.actions_probe_repo if args.actions_probe_repo is not None else cfg.get("actions_probe_repo")
         workers = args.workers or int(cfg.get("workers") or 6)
         snap, code = build_snapshot(owner, expected, probe_repo, args.repo, args.run_limit, args.auth_attempts, workers)
-        write_json(snap, args.output)
-        if args.output != "-":
+        if args.triage_only:
             sys.stdout.write(format_triage_summary(snap) + "\n")
+        else:
+            write_json(snap, args.output)
+            if args.output != "-":
+                sys.stdout.write(format_triage_summary(snap) + "\n")
         return code
 
     if args.command == "fetch-context":

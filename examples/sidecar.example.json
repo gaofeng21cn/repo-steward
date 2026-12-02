@@ -7,7 +7,7 @@
     "--model=gemini-pro-orchestrator-neon",
     "--title=Daily Repo Steward",
     "--",
-    "Follow the skill at /path/to/.gemini/config/skills/repo-steward/SKILL.md using local config /path/to/.config/repo-steward/config.json to execute today's autonomous multi-repo GitHub CI, PR, and Issue stewardship run."
+    "Follow the skill at /path/to/.gemini/config/skills/repo-steward/SKILL.md using local config /path/to/.config/repo-steward/config.json to execute today's fully autonomous multi-repo GitHub CI, PR, and Issue stewardship run. Treat repo_steward.py as a black-box CLI (do not read its source code). Start in Plan Mode with doctor, snapshot --triage-only, and parallel research subagents; challenge every open item (never rubber-stamp stale Issues as 'no new comments'). Delegate isolated worktree coding/CI/merge to Codex via codex-supervisor, call enter_plan_mode for Phase 3 anti-overdefense diff review before merge, and call enter_plan_mode again after verify-closeout so Orchestrator (Neon) writes a plain, non-technical executive report (explaining the full story, true gaps, and next-step options for anything still open) with technical receipts linked in closeout.md."
   ],
   "restart_policy": "always",
   "display_name": "Daily Repo Steward",
@@ -23,6 +23,7 @@
       "command(gh api)",
       "command(gh pr view)",
       "command(gh issue view)",
+      "command(gh run view)",
       "command(git status)",
       "command(git diff)",
       "command(git log)",
