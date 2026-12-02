@@ -32,6 +32,10 @@ Treat `scripts/repo_steward.py` as a black-box CLI. **Do NOT read its source cod
 
 ## Operating Discipline & Context Budget
 
+- **Zero Lingering Open Issues & High Initiative**: The default target state of every patrol is **zero lingering open Issues and zero stalled PRs**. Take high initiative on every item:
+  - *Direction valid / useful*: proactively build and ship the minimal fix or replacement PR (even when no PR exists yet, or when a Dependabot/contributor PR is merge-ready within authorized repo boundaries), verify CI + Phase 3 diff review, reply in the submitter's language, and close/merge.
+  - *Repo-side work complete* (only external business/production acceptance or upstream third-party tool limits remain): document the completed scope and supported path in the submitter's language and **close** the Issue cleanly rather than leaving zombie tracking issues open.
+  - *Wrong direction, out of scope, or lacks verifiable basis/design prerequisites*: reply respectfully in the submitter's original language explaining the exact reasoning and reopen criteria, and **close (`not planned`)**.
 - **Full autonomy**: Never pause routine bugfixes, green PRs, Dependabot bumps, or clear closures for manual approval. When a contributor PR's direction is valid but its implementation is flawed, autonomously design and land a minimal, clean replacement PR (retaining attribution and original branch refs).
 - **Protected boundary**: Never execute real production deployments, payments, refunds, customer deletions, secret edits, or formal releases/publications unless explicitly authorized for that exact target.
 - **Keep main conversation `< 150k` tokens**: Never dump `> 300`-line raw diffs, raw JSON snapshots, raw CI logs, or raw Codex event streams into the main chat. Offload large diffs/logs to short-lived `research` subagents returning concise plain-text conclusions.
@@ -56,13 +60,11 @@ Perform these steps while still in **Orchestrator (Neon) Plan Mode**:
    - `python3 <repo>/scripts/repo_steward.py doctor --config <cfg>`
    - `python3 <repo>/scripts/repo_steward.py snapshot --config <cfg> --triage-only`
 3. Launch parallel read-only `research` subagents (`Model: "flash"`) grouped by repository cluster to inspect target repo `README.md`, `AGENTS.md`, SSOT contracts, open PR diffs/comments, **ALL open Issues (including multi-day stale ones)**, and failing default-branch CI logs.
-4. **Anti-Zombie Rule for Open Items**: NEVER rubber-stamp an open PR or Issue merely because *"no new comments arrived / existing reply is still accurate"*. For every open item (especially `[idle >= 2d]` or carried over from previous patrols), Orchestrator (Neon) MUST verify:
-   - *Can we autonomously advance or narrow it now?* (e.g., ship a clean standalone sub-slice, decouple finished runtime fixes from external domain acceptance, document an upstream hard limit and close locally if no local work remains, or verify/trigger a Dependabot rebase.)
-   - *If it genuinely cannot be closed autonomously, classify the exact gap*:
-     - `external_upstream_limit`: Blocked by an upstream third-party tool/API gap (assess whether documenting & closing locally is cleaner than keeping open indefinitely).
-     - `product_architecture_decision_needed`: Requires a design/scope trade-off by the owner (must surface 2 concrete options + 1 recommendation so the user can decide in one sentence).
-     - `external_production_or_domain_acceptance`: Runtime code is ready/merged, awaiting real production environment, credentials, or domain evaluation by a specific owner (flag clearly if stalled > 5–7 days).
-     - `waiting_external_bot_or_reporter`: Waiting on a concrete external trigger (e.g., `@dependabot rebase` or reporter reproduction details).
+4. **Anti-Zombie & Zero-Open-Issues Rule**: NEVER leave an open PR or Issue open merely because *"no new comments arrived / existing reply is still accurate"* or wait passively on a green Dependabot PR. For every open item (especially `[idle >= 1d]` or carried over from prior patrols), Orchestrator (Neon) MUST decisively route it into one of four active closures:
+   - **Proactively fix & land**: Direction is valid or confirmed useful after research -> assign Codex to implement the minimal fix / replacement PR (or directly rebase/merge a clean Dependabot/contributor PR within authorized boundaries), run Phase 3 review, reply, and close.
+   - **Close as completed (`completed`)**: All repo-side runtime/code work is shipped, and remaining steps are external production deployment or domain acceptance -> document delivered scope and close cleanly.
+   - **Close as not planned (`not planned`)**: Direction conflicts with product design, cannot be judged due to missing reproducible evidence/prerequisites, or is purely blocked by an external upstream third-party limit with a working native path -> reply clearly in the submitter's original language and close.
+   - **Keep open ONLY when actively executing or awaiting an irreversible owner call**: Only keep an item open if a fix PR/CI is actively in flight or a truly irreversible production/security/core-identity trade-off requires owner input (in which case state the full story, exact gap, and 2 options + recommendation in plain Chinese).
 5. Once every actionable item has a concrete verdict and Codex brief specification, call `exit_plan_mode` to execute.
 
 ## Phase 2: Delegated Isolated Execution via Codex Supervisor

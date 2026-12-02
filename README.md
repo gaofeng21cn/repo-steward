@@ -52,6 +52,7 @@ python3 -m unittest discover -s tests -v
 
 ## Safety Boundaries
 
+- **Zero lingering open issues**: Proactively fix and ship valid work, or close out-of-scope / unjudgeable / upstream-only items with a clear, respectful reply in the submitter's original language.
 - **Primary checkouts stay untouched**: Dependencies, builds, and tests run strictly inside temporary `git worktree` directories.
 - **Recoverable cleanup**: Expired `YYYYMMDD-*` audit directories are moved to Trash instead of permanently deleted.
 - **Pre-merge anti-overdefense gate**: Self-written replacement PRs undergo an explicit diff review before merge to prevent unrequested static byte caps, fail-closed directory checks on harmless files, or silent tightening of defaults.
