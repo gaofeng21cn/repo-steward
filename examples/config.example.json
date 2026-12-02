@@ -1,0 +1,21 @@
+{
+  "owner": "your-github-login",
+  "expected_login": "your-github-login",
+  "actions_probe_repo": "your-github-login/your-primary-repo",
+  "workspace_roots": [
+    "/path/to/workspace",
+    "/path/to/workspace/app"
+  ],
+  "state_dir": "/path/to/.config/repo-steward/state",
+  "retention_days": 14,
+  "memory_max_bytes": 12288,
+  "memory_keep_sections": 4,
+  "workers": 6,
+  "trust_registry_repo": "your-github-login/your-private-ops-repo",
+  "trust_registry_path": "operations/github-collaboration.md",
+  "trust_registry_local_entry": "/path/to/workspace/your-private-ops-repo/README.md",
+  "codex_supervisor_ctl": "/path/to/.gemini/config/plugins/codex-supervisor/skills/codex-supervisor/scripts/codex-ctl.mjs",
+  "codex_supervisor_daemon": "/path/to/.gemini/config/plugins/codex-supervisor/skills/codex-supervisor/scripts/bridge-daemon.mjs",
+  "codex_model": "gpt-6.2-sol",
+  "codex_reasoning_effort": "xhigh"
+}

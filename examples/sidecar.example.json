@@ -1,0 +1,34 @@
+{
+  "builtin": "schedule",
+  "args": [
+    "CRON_TZ=UTC 0 3 * * *",
+    "agentapi",
+    "new-conversation",
+    "--model=gemini-pro-orchestrator-neon",
+    "--title=Daily Repo Steward",
+    "--",
+    "Follow the skill at /path/to/.gemini/config/skills/repo-steward/SKILL.md using local config /path/to/.config/repo-steward/config.json to execute today's autonomous multi-repo GitHub CI, PR, and Issue stewardship run."
+  ],
+  "restart_policy": "always",
+  "display_name": "Daily Repo Steward",
+  "description": "Every day at 3:00 AM, runs Repo Steward with Orchestrator (Neon), deterministic patrol scripts, and Codex Supervisor for autonomous multi-repo GitHub stewardship.",
+  "agent_permissions": {
+    "workspace_uris": [
+      "file:///path/to/repo-steward"
+    ],
+    "access_grants": [
+      "command(python3 /path/to/repo-steward/scripts/repo_steward.py)",
+      "command(node /path/to/codex-supervisor/scripts/bridge-daemon.mjs)",
+      "command(node /path/to/codex-supervisor/scripts/codex-ctl.mjs)",
+      "command(gh api)",
+      "command(gh pr view)",
+      "command(gh issue view)",
+      "command(git status)",
+      "command(git diff)",
+      "command(git log)",
+      "read_file(/path/to/.config/repo-steward)",
+      "read_file(/path/to/workspace)",
+      "write_file(/path/to/repo-steward-state)"
+    ]
+  }
+}
