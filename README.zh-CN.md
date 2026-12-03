@@ -1,5 +1,9 @@
 <p align="center">
-  <img src="assets/branding/repo-steward-logo.png" alt="Repo Steward logo" width="132" />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/branding/repo-steward-logo-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/branding/repo-steward-logo.png" />
+    <img src="assets/branding/repo-steward-logo.png" alt="Repo Steward logo" width="132" />
+  </picture>
 </p>
 
 # Repo Steward
