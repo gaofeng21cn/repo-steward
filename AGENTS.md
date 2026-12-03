@@ -1,18 +1,11 @@
 # Repo Steward Repository Guidelines
 
-This repository implements **Repo Steward**, a privacy-decoupled, zero-dependency Python CLI and Antigravity/Codex workflow skill for autonomous multi-repo GitHub stewardship.
+Repo Steward pairs a read-only GitHub patrol CLI with a Skill for triage and explicitly authorized maintenance. The Skill owns issue dispositions and reporting.
 
-## Repository Rules
+- Keep real GitHub usernames, local paths, private repository slugs, trust registries, credentials, and audit payloads out of Git. Use the external local configuration.
+- Keep `scripts/repo_steward.py` on Python 3.10+ standard library and the `gh` CLI.
+- Keep routine patrol read-only. Use evidence of a merged fix or a confirmed duplicate for authorized automated issue closure. Preserve genuine open work.
+- Keep maintenance scoped to the approved fix with proportionate verification. Routine patrol and remediation leave target-repository gates and contract locks outside their scope.
+- Use English for new public text and the submitter's language for replies. Maintain `README.zh-CN.md` as the Chinese mirror.
 
-- **Zero personal or private data in git**: Never commit real GitHub usernames, local home directories, private repository slugs, collaborator registries, tokens, or live audit payloads. All personal configuration belongs in `~/.config/repo-steward/config.json` (or `$REPO_STEWARD_CONFIG`) outside this repository.
-- **Zero third-party runtime dependencies**: Keep `scripts/repo_steward.py` strictly Python 3.10+ standard library + `gh` CLI so it runs reliably in scheduled and sandboxed environments.
-- **Proportionate engineering**: Avoid adding speculative byte caps, fragile allowlists, or hard failures without concrete reachable failure modes.
-- **Public GitHub text in English**: Keep commits, PRs, issues, code comments, and `README.md` / `SKILL.md` in clear English (`README.zh-CN.md` is the localized Chinese mirror).
-
-## Verification
-
-Run the offline unit test suite and privacy scan before committing or opening a PR:
-
-```bash
-python3 -m unittest discover -s tests -v
-```
+Run the offline tests with `python3 -B -m unittest discover -s tests -v`.

@@ -7,19 +7,17 @@
     "--model=gemini-pro-orchestrator-neon",
     "--title=Daily Repo Steward",
     "--",
-    "Follow the skill at /path/to/.gemini/config/skills/repo-steward/SKILL.md using local config /path/to/.config/repo-steward/config.json to execute today's fully autonomous multi-repo GitHub CI, PR, and Issue stewardship run. Treat repo_steward.py as a black-box CLI (do not read its source code). Operate under the zero-lingering-open-issues and high-initiative policy: proactively fix and ship valid issues/PRs, merge clean Dependabot PRs directly, and close wrong-direction, unjudgeable, or upstream-only items with a respectful reply in the submitter's language. Start in Plan Mode with doctor, snapshot --triage-only, and parallel research subagents; delegate isolated worktree coding/CI/merge to Codex via codex-supervisor; call enter_plan_mode for Phase 3 anti-overdefense diff review before merge; and call enter_plan_mode again after verify-closeout so Orchestrator (Neon) writes a plain executive report (technical receipts linked in closeout.md)."
+    "Follow /path/to/.gemini/config/skills/repo-steward/SKILL.md and run a read-only GitHub patrol with /path/to/.config/repo-steward/config.json. Report verified outcomes, actionable open work, and items awaiting evidence or decisions. Include links to material items."
   ],
   "restart_policy": "always",
   "display_name": "Daily Repo Steward",
-  "description": "Every day at 3:00 AM, runs Repo Steward with Orchestrator (Neon), deterministic patrol scripts, and Codex Supervisor for autonomous multi-repo GitHub stewardship.",
+  "description": "Runs the daily read-only Repo Steward GitHub patrol and reports actionable work.",
   "agent_permissions": {
     "workspace_uris": [
       "file:///path/to/repo-steward"
     ],
     "access_grants": [
       "command(python3 /path/to/repo-steward/scripts/repo_steward.py)",
-      "command(node /path/to/codex-supervisor/scripts/bridge-daemon.mjs)",
-      "command(node /path/to/codex-supervisor/scripts/codex-ctl.mjs)",
       "command(gh api)",
       "command(gh pr view)",
       "command(gh issue view)",
@@ -28,8 +26,7 @@
       "command(git diff)",
       "command(git log)",
       "read_file(/path/to/.config/repo-steward)",
-      "read_file(/path/to/workspace)",
-      "write_file(/path/to/repo-steward-state)"
+      "read_file(/path/to/workspace)"
     ]
   }
 }
