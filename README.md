@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/branding/repo-steward-logo.png" alt="Repo Steward logo" width="132" />
+</p>
+
 # Repo Steward
 
 **Repo Steward** surveys GitHub CI, pull requests, and issues across configured repositories. Its Python CLI collects read-only snapshots and context. The [Skill](skills/repo-steward/SKILL.md) guides issue dispositions, reporting and explicitly authorized maintenance.

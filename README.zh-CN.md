@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/branding/repo-steward-logo.png" alt="Repo Steward logo" width="132" />
+</p>
+
 # Repo Steward
 
 **Repo Steward** 巡检已配置仓库的 GitHub CI、PR 和 Issue。Python CLI 只读采集快照和上下文。[Skill](skills/repo-steward/SKILL.md) 负责判断 Issue 处置方式、汇报和执行明确授权的维护。
