@@ -15,6 +15,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from typing import Any, Callable, Sequence
 
@@ -100,14 +101,31 @@ def safe_error(exc: CommandFailure) -> dict[str, Any]:
     }
 
 
+def is_transient_failure(exc: CommandFailure) -> bool:
+    """Retry only transport failures and HTTP overload/secondary-rate-limit responses."""
+    message = exc.stderr.lower()
+    if "secondary rate limit" in message:
+        return True
+    if re.search(r"(?<!\d)(?:http\s*)?(?:502|503|504)(?!\d)", message):
+        return True
+    transport_patterns = (
+        r"\btimed?\s*out\b",
+        r"\bconnection reset\b",
+        r"\btls\b.*\b(?:reset|eof|handshake)\b",
+        r"\bunexpected eof\b",
+        r"\bssl\b.*\b(?:reset|eof)\b",
+    )
+    return any(re.search(pattern, message) for pattern in transport_patterns)
+
+
 def call_with_transient_retry(fn: Callable[[], Any], *, retries: int = 1, delay: float = 1.5) -> Any:
-    """Retry once on transient network/EOF errors while letting permanent failures surface."""
+    """Retry once on transient network/overload errors while letting permanent failures surface."""
     attempt = 0
     while True:
         try:
             return fn()
         except CommandFailure as exc:
-            if attempt >= retries or error_class(exc.stderr) != "transport_error":
+            if attempt >= retries or not is_transient_failure(exc):
                 raise
             attempt += 1
             time.sleep(delay)
@@ -831,8 +849,8 @@ def rotate_memory_file(
 
     if not dry_run:
         history_dir.mkdir(parents=True, exist_ok=True)
-        archive_path.write_text(archive_body, encoding="utf-8")
-        memory_path.write_text(new_memory, encoding="utf-8")
+        _write_text_atomic(archive_path, archive_body)
+        _write_text_atomic(memory_path, new_memory)
 
     return {
         "rotated": True,
@@ -846,6 +864,32 @@ def rotate_memory_file(
     }
 
 
+def _write_text_atomic(path: Path, payload: str) -> None:
+    """Replace a UTF-8 text file only after its complete sibling temp file is durable."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            delete=False,
+        ) as handle:
+            temp_path = Path(handle.name)
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp_path, path)
+    except BaseException:
+        if temp_path is not None:
+            try:
+                temp_path.unlink()
+            except FileNotFoundError:
+                pass
+        raise
+
+
 def write_json(value: Any, output: str) -> None:
     payload = f"{json.dumps(value, indent=2, ensure_ascii=False, sort_keys=True)}\n"
     if output == "-":
@@ -853,7 +897,7 @@ def write_json(value: Any, output: str) -> None:
         return
     path = Path(output).expanduser()
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(payload, encoding="utf-8")
+    _write_text_atomic(path, payload)
 
 
 def require_arg(val: str | None, name: str) -> str:

@@ -16,6 +16,73 @@ import repo_steward as rs  # noqa: E402
 
 
 class RepoStewardTests(unittest.TestCase):
+    def test_transient_failure_classification_is_narrow(self) -> None:
+        retryable = [
+            "request timed out",
+            "TLS connection reset by peer",
+            "HTTP 502 Bad Gateway",
+            "HTTP 503 Service Unavailable",
+            "HTTP 504 Gateway Timeout",
+            "You have exceeded a secondary rate limit",
+        ]
+        permanent = [
+            "HTTP 401 Bad credentials",
+            "HTTP 403 Forbidden",
+            "HTTP 404 Not Found",
+            "HTTP 422 Validation Failed",
+            "HTTP 500 Internal Server Error",
+            "invalid argument",
+        ]
+        for message in retryable:
+            with self.subTest(message=message):
+                self.assertTrue(rs.is_transient_failure(rs.CommandFailure(("gh", "api"), 1, message)))
+        for message in permanent:
+            with self.subTest(message=message):
+                self.assertFalse(rs.is_transient_failure(rs.CommandFailure(("gh", "api"), 1, message)))
+
+    def test_retry_runs_only_for_transient_failures(self) -> None:
+        with mock.patch.object(rs.time, "sleep") as sleep:
+            attempts = 0
+
+            def flaky():
+                nonlocal attempts
+                attempts += 1
+                if attempts == 1:
+                    raise rs.CommandFailure(("gh", "api"), 1, "HTTP 503 Service Unavailable")
+                return "ok"
+
+            self.assertEqual(rs.call_with_transient_retry(flaky), "ok")
+            self.assertEqual(attempts, 2)
+            sleep.assert_called_once()
+
+        for message in ("HTTP 401 Bad credentials", "HTTP 403 Forbidden", "HTTP 404 Not Found"):
+            with self.subTest(message=message), mock.patch.object(rs.time, "sleep") as sleep:
+                fn = mock.Mock(side_effect=rs.CommandFailure(("gh", "api"), 1, message))
+                with self.assertRaises(rs.CommandFailure):
+                    rs.call_with_transient_retry(fn)
+                fn.assert_called_once()
+                sleep.assert_not_called()
+
+    def test_atomic_writers_leave_existing_file_intact_on_replace_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            output = root / "state" / "snapshot.json"
+            output.parent.mkdir()
+            output.write_text("old state\n", encoding="utf-8")
+            with mock.patch.object(rs.os, "replace", side_effect=OSError("replace failed")):
+                with self.assertRaises(OSError):
+                    rs.write_json({"new": True}, str(output))
+            self.assertEqual(output.read_text(encoding="utf-8"), "old state\n")
+            self.assertEqual(list(output.parent.glob(f".{output.name}.*")), [])
+
+            memory = root / "memory.md"
+            memory.write_text("old memory\n", encoding="utf-8")
+            with mock.patch.object(rs.os, "replace", side_effect=OSError("replace failed")):
+                with self.assertRaises(OSError):
+                    rs._write_text_atomic(memory, "new memory\n")
+            self.assertEqual(memory.read_text(encoding="utf-8"), "old memory\n")
+            self.assertEqual(list(root.glob(f".{memory.name}.*")), [])
+
     def test_compare_snapshots_detects_identical_and_changed(self) -> None:
         base = {
             "schema": rs.SNAPSHOT_SCHEMA,
@@ -212,6 +279,21 @@ class RepoStewardTests(unittest.TestCase):
             arch_text = arch.read_text(encoding="utf-8")
             self.assertIn("# Run 1", arch_text)
             self.assertIn("# Run 4", arch_text)
+
+    def test_rotate_memory_file_replaces_archive_and_memory_atomically(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mem = root / "memory.md"
+            hist = root / "history"
+            sections = [f"# Run {i}\n\n" + ("x" * 100) + "\n\n" for i in range(1, 5)]
+            mem.write_text("".join(sections), encoding="utf-8")
+            with mock.patch.object(rs, "_write_text_atomic", wraps=rs._write_text_atomic) as atomic:
+                result = rs.rotate_memory_file(
+                    mem, hist, max_bytes=100, keep_sections=1, today=date(2026, 12, 2)
+                )
+            self.assertTrue(result["rotated"])
+            self.assertEqual(atomic.call_count, 2)
+            self.assertEqual([Path(call.args[0]).parent for call in atomic.call_args_list], [hist, root])
 
     def test_load_config_explicit_missing_raises(self) -> None:
         with self.assertRaises(FileNotFoundError):
