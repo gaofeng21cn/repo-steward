@@ -24,7 +24,7 @@
 
 ### 1. Create Your Local Config
 
-Keep account logins, workspace paths, and optional private trust-registry pointers outside this repository (default path: `~/.config/repo-steward/config.json`):
+Keep account logins, workspace paths, the state directory, and optional private trust-registry pointers outside this repository (default path: `~/.config/repo-steward/config.json`):
 
 ```bash
 mkdir -p ~/.config/repo-steward
@@ -52,6 +52,10 @@ python3 -m unittest discover -s tests -v
 ```
 
 ## Patrol and Maintenance
+
+The CLI writes saved state atomically and automatically retries transient GitHub API failures such as HTTP 502, 503, 504, and TLS handshake or connection errors.
+
+For authorized maintenance, a scheduled patrol can request a workflow run through GitHub’s `dispatch_workflow` operation and check the resulting run to confirm the outcome. A scheduled patrol can build on prior runs by keeping recent findings in rolling `memory.md` and reusable lessons in local `lessons.md`.
 
 The scheduled example runs a read-only patrol. Authorized automatic closure requires a verified fix on the default branch or a confirmed duplicate. Actionable bugs, feature requests and unresolved follow-ups stay open and appear in the summary.
 

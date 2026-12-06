@@ -12,6 +12,14 @@
 
 [English README](README.md)
 
+## 仓库结构
+
+- `scripts/repo_steward.py` — GitHub 巡检与审计 CLI
+- `skills/repo-steward/SKILL.md` — 巡检与维护指引
+- `examples/config.example.json` — 独立于仓库的本机配置模板
+- `examples/sidecar.example.json` — Antigravity 定时任务模板
+- `tests/test_repo_steward.py` — 离线单元测试
+
 ## 快速开始
 
 ### 1. 创建本机解耦配置
@@ -35,7 +43,7 @@ python3 scripts/repo_steward.py snapshot --config ~/.config/repo-steward/config.
 
 ### 3. 安装 Skill 与可选定时任务
 
-将 `skills/repo-steward` 链接到 Antigravity 的 Skills 目录，按本机路径配置 `examples/sidecar.example.json` 后在 Automations 中启用。
+将 `skills/repo-steward` 链接到 Antigravity 的 Skills 目录（`~/.gemini/config/skills/repo-steward`），按本机路径将 `examples/sidecar.example.json` 调整后存为 `~/.gemini/config/sidecars/daily-repo-steward/sidecar.json`，再在 Antigravity Automations 中启用。
 
 ### 4. 运行离线单元测试
 
@@ -44,6 +52,10 @@ python3 -m unittest discover -s tests -v
 ```
 
 ## 巡检与维护
+
+CLI 原子写入持久化状态，遇到 GitHub API 的 HTTP 502、503、504 或 TLS 握手、连接中断等瞬态故障时自动重试。
+
+经授权维护时，定时巡检可通过 GitHub 的 `dispatch_workflow` 操作触发工作流，并回读该次运行确认结果。定时巡检可将近期发现记入滚动更新的 `memory.md`，将可复用的经验沉淀到本地 `lessons.md`，供后续巡检参考。
 
 定时示例执行只读巡检。授权后的自动关单仅适用于已核实默认分支合入修复或已确认重复的 Issue。真实缺陷、功能需求和仍待跟进的事项保持开放，并在摘要中标明进展或下一步。
 
