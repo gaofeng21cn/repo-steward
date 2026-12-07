@@ -1,8 +1,8 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/branding/repo-steward-logo-dark.png" />
-    <source media="(prefers-color-scheme: light)" srcset="assets/branding/repo-steward-logo.png" />
-    <img src="assets/branding/repo-steward-logo.png" alt="Repo Steward logo" width="132" />
+    <source media="(prefers-color-scheme: dark)" srcset="assets/branding/repo-steward-logo-dark.webp" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/branding/repo-steward-logo.webp" />
+    <img src="assets/branding/repo-steward-logo.webp" alt="Repo Steward logo" width="132" decoding="async" />
   </picture>
 </p>
 
@@ -14,9 +14,9 @@
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/branding/repo-steward-overview-dark.png" />
-    <source media="(prefers-color-scheme: light)" srcset="assets/branding/repo-steward-overview.png" />
-    <img src="assets/branding/repo-steward-overview.png" alt="Repo Steward patrol and self-evolution overview" width="100%" />
+    <source media="(prefers-color-scheme: dark)" srcset="assets/branding/repo-steward-overview-dark.webp" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/branding/repo-steward-overview.webp" />
+    <img src="assets/branding/repo-steward-overview.webp" alt="Repo Steward patrol and self-evolution overview" width="100%" decoding="async" loading="lazy" />
   </picture>
 </p>
 
