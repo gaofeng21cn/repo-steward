@@ -6,11 +6,21 @@
   </picture>
 </p>
 
-# Repo Steward
+<p align="center"><a href="./README.md">English</a> | <strong>中文</strong></p>
+
+<h1 align="center">Repo Steward</h1>
 
 **Repo Steward** 巡检已配置仓库的 GitHub CI、PR 和 Issue。Python CLI 只读采集快照和上下文。[Skill](skills/repo-steward/SKILL.md) 负责判断 Issue 处置方式、汇报和执行明确授权的维护。
 
 [English README](README.md)
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/branding/repo-steward-overview-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/branding/repo-steward-overview.png" />
+    <img src="assets/branding/repo-steward-overview.png" alt="Repo Steward 仓库巡检与自演进总览" width="100%" />
+  </picture>
+</p>
 
 ## 仓库结构
 

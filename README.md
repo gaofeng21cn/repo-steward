@@ -6,11 +6,19 @@
   </picture>
 </p>
 
-# Repo Steward
+<p align="center"><strong>English</strong> | <a href="./README.zh-CN.md">中文</a></p>
+
+<h1 align="center">Repo Steward</h1>
 
 **Repo Steward** surveys GitHub CI, pull requests, and issues across configured repositories. Its Python CLI collects read-only snapshots and context. The [Skill](skills/repo-steward/SKILL.md) guides issue dispositions, reporting and explicitly authorized maintenance.
 
-[中文文档](README.zh-CN.md)
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/branding/repo-steward-overview-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/branding/repo-steward-overview.png" />
+    <img src="assets/branding/repo-steward-overview.png" alt="Repo Steward patrol and self-evolution overview" width="100%" />
+  </picture>
+</p>
 
 ## Repository Layout
 
