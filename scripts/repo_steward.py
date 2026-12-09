@@ -1236,28 +1236,15 @@ def _audit_single_repo_standard(
     if check_github:
         try:
             gh_data = call_with_transient_retry(
-                lambda: run_json(
-                    [
-                        "gh",
-                        "repo",
-                        "view",
-                        repo_full,
-                        "--json",
-                        "description,repositoryTopics,licenseInfo,isPrivate",
-                    ]
-                )
+                lambda: run_json(["gh", "api", f"repos/{repo_full}"])
             )
             if isinstance(gh_data, dict):
-                is_priv = bool(gh_data.get("isPrivate"))
+                is_priv = bool(gh_data.get("private"))
                 desc = str(gh_data.get("description") or "").strip()
-                raw_topics = gh_data.get("repositoryTopics") or []
-                topics = [
-                    str(t.get("name"))
-                    for t in raw_topics
-                    if isinstance(t, dict) and t.get("name")
-                ]
-                lic_info = gh_data.get("licenseInfo") if isinstance(gh_data.get("licenseInfo"), dict) else {}
-                spdx_id = str(lic_info.get("spdxId") or "")
+                raw_topics = gh_data.get("topics") or []
+                topics = [str(t) for t in raw_topics if isinstance(t, str) and t]
+                lic_info = gh_data.get("license") if isinstance(gh_data.get("license"), dict) else {}
+                spdx_id = str(lic_info.get("spdx_id") or "")
                 github_meta = {
                     "is_private": is_priv,
                     "spdx_id": spdx_id,
