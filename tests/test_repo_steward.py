@@ -306,6 +306,105 @@ class RepoStewardTests(unittest.TestCase):
             self.assertEqual(loaded["owner"], "alice")
             self.assertEqual(loaded["workers"], 4)
 
+    def test_audit_repo_standard_validates_language_tracks_spdx_and_zero_disclosure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            pub_en = ws / "sample-en"
+            (pub_en / "assets" / "branding").mkdir(parents=True)
+            (pub_en / ".github" / "workflows").mkdir(parents=True)
+            for fn in ("logo.webp", "logo-dark.webp", "overview.webp", "overview-dark.webp"):
+                (pub_en / "assets" / "branding" / fn).write_bytes(b"RIFFxxxxWEBP")
+            header_pic = (
+                '<p align="center"><picture>'
+                '<source media="(prefers-color-scheme: dark)" srcset="assets/branding/logo-dark.webp" />'
+                '<img src="assets/branding/logo.webp" alt="Sample logo" width="132" decoding="async" />'
+                '</picture></p>\n'
+            )
+            overview_pic = (
+                '<p align="center"><picture>'
+                '<source media="(prefers-color-scheme: dark)" srcset="assets/branding/overview-dark.webp" />'
+                '<img src="assets/branding/overview.webp" alt="Overview" width="100%" decoding="async" />'
+                '</picture></p>\n'
+            )
+            (pub_en / "README.md").write_text(
+                header_pic + '<p align="center"><a href="./README.zh-CN.md">简体中文</a></p>\n' + overview_pic + "\nGlobal runtime.\n",
+                encoding="utf-8",
+            )
+            (pub_en / "README.zh-CN.md").write_text(
+                header_pic
+                + '<p align="center"><a href="./README.md">English</a></p>\n'
+                + overview_pic
+                + "\n面向全球开发者的跨平台统一运行时与协议契约框架，支持完整的零溢出双态视觉规范与确定性自动化测试。\n",
+                encoding="utf-8",
+            )
+            (pub_en / "LICENSE").write_text(
+                "Apache License\nVersion 2.0, January 2004\n   Copyright [yyyy] [name of copyright owner]\n",
+                encoding="utf-8",
+            )
+            (pub_en / "NOTICE").write_text("Copyright 2026 Example Contributors\n", encoding="utf-8")
+            (pub_en / "AGENTS.md").write_text("# Agents\n", encoding="utf-8")
+            (pub_en / "SECURITY.md").write_text("# Security\n", encoding="utf-8")
+            (pub_en / ".github" / "workflows" / "ci.yml").write_text("name: CI\n", encoding="utf-8")
+
+            priv_zh = ws / "internal-vault"
+            (priv_zh / "assets" / "branding").mkdir(parents=True)
+            for fn in ("logo.webp", "overview.webp"):
+                (priv_zh / "assets" / "branding" / fn).write_bytes(b"RIFFxxxxWEBP")
+            zh_pic = (
+                '<picture><img src="assets/branding/logo.webp" alt="Vault logo" width="132" /></picture>\n'
+                '<picture><img src="assets/branding/overview.webp" alt="Overview" width="100%" /></picture>\n'
+            )
+            (priv_zh / "README.md").write_text(
+                zh_pic + '<a href="./README.en.md">English</a>\n内部中文知识库治理与日常文档同步工作流规范说明，提供完整校验能力。\n',
+                encoding="utf-8",
+            )
+            (priv_zh / "README.en.md").write_text(
+                zh_pic + '<a href="./README.md">中文</a>\nInternal vault governance workflow.\n',
+                encoding="utf-8",
+            )
+            (priv_zh / "LICENSE").write_text(
+                "Apache License\nVersion 2.0, January 2004\n   Copyright [yyyy] [name of copyright owner]\n",
+                encoding="utf-8",
+            )
+            (priv_zh / "NOTICE").write_text("Copyright 2026 Example Contributors\n", encoding="utf-8")
+            (priv_zh / "AGENTS.md").write_text("# Agents\n", encoding="utf-8")
+
+            registry = {
+                "standard_version": "opl_repo_standard.v1",
+                "repositories": [
+                    {
+                        "repo": "example/sample-en",
+                        "slug": "sample-en",
+                        "local_dir": "sample-en",
+                        "visibility": "public",
+                        "kind": "project",
+                        "language_track": "en-primary",
+                        "license": "Apache-2.0",
+                    },
+                    {
+                        "repo": "example/internal-vault",
+                        "slug": "internal-vault",
+                        "local_dir": "internal-vault",
+                        "visibility": "private",
+                        "kind": "project",
+                        "language_track": "zh-primary",
+                        "license": "Apache-2.0",
+                    },
+                ],
+            }
+            clean_report = rs.audit_repo_standard(registry, ws)
+            self.assertEqual(clean_report["summary"]["total_violations"], 0)
+            self.assertEqual(clean_report["summary"]["passing_repositories"], 2)
+
+            # Inject private repo name leak & modified Apache appendix into public repo
+            (pub_en / "AGENTS.md").write_text("Never sync directly from internal-vault.\n", encoding="utf-8")
+            (pub_en / "LICENSE").write_text("Apache License\nVersion 2.0, January 2004\nCopyright 2026 Custom\n", encoding="utf-8")
+            leaky_report = rs.audit_repo_standard(registry, ws)
+            pub_res = leaky_report["repositories"][0]
+            self.assertFalse(pub_res["ok"])
+            self.assertIn("private_repo_name_disclosure:AGENTS.md:internal-vault", pub_res["violations"])
+            self.assertIn("apache_license_appendix_modified:breaks_github_spdx_badge", pub_res["violations"])
+
 
 if __name__ == "__main__":
     unittest.main()

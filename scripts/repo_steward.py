@@ -21,12 +21,20 @@ from typing import Any, Callable, Sequence
 
 SNAPSHOT_SCHEMA = "repo-steward.snapshot.v1"
 FOLD_SCHEMA = "repo-steward.fold.v1"
+STANDARD_AUDIT_SCHEMA = "repo-steward.standard-audit.v1"
 DEFAULT_CONFIG_PATH = Path.home() / ".config" / "repo-steward" / "config.json"
 DEFAULT_RETENTION_DAYS = 14
 DEFAULT_MEMORY_MAX_BYTES = 12288
 DEFAULT_MEMORY_KEEP_SECTIONS = 4
 DEFAULT_DIFF_MAX_BYTES = 512 * 1024
 DATE_PREFIX_RE = re.compile(r"^(\d{8})(?:$|[^0-9].*)")
+CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
+IMG_SRC_RE = re.compile(r"""(?:src|srcset)=["']([^"']+)["']""")
+MD_IMG_RE = re.compile(r"""!\[[^\]]*\]\(([^)]+)\)""")
+HOME_PATH_LEAK_RE = re.compile(r"/(?:Users|home)/([A-Za-z0-9._-]+)/")
+ALLOWED_PUBLIC_HOME_USERS = frozenset(
+    {"runner", "alice", "bob", "user", "username", "example", "developer", "operator", "admin", "ubuntu", "debian", "root"}
+)
 
 
 @dataclass(frozen=True)
@@ -1035,7 +1043,333 @@ def build_parser() -> argparse.ArgumentParser:
     p_rot.add_argument("--today", help="Override archive date YYYYMMDD")
     p_rot.add_argument("--dry-run", action="store_true")
 
+    p_std = sub.add_parser("audit-standard", help="deterministically audit repositories against opl_repo_standard.v1")
+    add_common(p_std)
+    p_std.add_argument("--registry", help="Path to repository-standard-registry.json")
+    p_std.add_argument("--workspace-root", help="Base workspace directory containing local checkouts")
+    p_std.add_argument("--target-map", help="Optional JSON mapping slug -> {target_dir} for worktree validation")
+    p_std.add_argument("--repo", action="append", default=[], help="Optional slug or owner/slug filter")
+    p_std.add_argument("--check-github", action="store_true", help="Also verify live GitHub SPDX license, topics, and description")
+    p_std.add_argument("--workers", type=int)
+    p_std.add_argument("--output", default="-")
+
     return root
+
+
+def _extract_local_image_refs(markdown_text: str) -> list[str]:
+    refs: list[str] = []
+    for raw in IMG_SRC_RE.findall(markdown_text):
+        part = raw.strip().split()[0]
+        if part and not part.startswith(("http://", "https://", "data:", "#")):
+            refs.append(part.lstrip("./"))
+    for raw in MD_IMG_RE.findall(markdown_text):
+        part = raw.strip().split()[0]
+        if part and not part.startswith(("http://", "https://", "data:", "#")):
+            refs.append(part.lstrip("./"))
+    return refs
+
+
+def _audit_single_repo_standard(
+    entry: dict[str, Any],
+    repo_dir: Path,
+    private_slugs: set[str],
+    *,
+    check_github: bool = False,
+) -> dict[str, Any]:
+    slug = str(entry.get("slug") or "")
+    repo_full = str(entry.get("repo") or slug)
+    visibility = str(entry.get("visibility") or "public")
+    kind = str(entry.get("kind") or "project")
+    track = str(entry.get("language_track") or "en-primary")
+    expected_license = str(entry.get("license") or "Apache-2.0")
+    violations: list[str] = []
+
+    if not repo_dir.is_dir():
+        return {
+            "repo": repo_full,
+            "slug": slug,
+            "visibility": visibility,
+            "kind": kind,
+            "language_track": track,
+            "license": expected_license,
+            "target_dir": str(repo_dir),
+            "ok": False,
+            "violations": [f"missing_local_checkout:{repo_dir}"],
+        }
+
+    readme_main = repo_dir / "README.md"
+    readme_zh = repo_dir / "README.zh-CN.md"
+    readme_en = repo_dir / "README.en.md"
+    active_readmes: list[Path] = []
+
+    if track == "en-single":
+        if not readme_main.is_file():
+            violations.append("missing_readme:README.md")
+        else:
+            active_readmes.append(readme_main)
+        if readme_zh.exists():
+            violations.append("unexpected_secondary_readme:README.zh-CN.md")
+        if readme_en.exists():
+            violations.append("unexpected_secondary_readme:README.en.md")
+    elif track == "en-primary":
+        if not readme_main.is_file():
+            violations.append("missing_readme:README.md")
+        if not readme_zh.is_file():
+            violations.append("missing_readme:README.zh-CN.md")
+        if readme_en.exists():
+            violations.append("stale_duplicate_readme:README.en.md")
+        if readme_main.is_file() and readme_zh.is_file():
+            active_readmes.extend([readme_main, readme_zh])
+            en_text = readme_main.read_text(encoding="utf-8", errors="replace")
+            zh_text = readme_zh.read_text(encoding="utf-8", errors="replace")
+            if "README.zh-CN.md" not in en_text:
+                violations.append("missing_lang_switch:README.md->README.zh-CN.md")
+            if "README.md" not in zh_text:
+                violations.append("missing_lang_switch:README.zh-CN.md->README.md")
+            en_cjk = len(CJK_CHAR_RE.findall(en_text))
+            zh_cjk = len(CJK_CHAR_RE.findall(zh_text))
+            if zh_cjk < 30 or zh_cjk <= en_cjk:
+                violations.append(f"language_mismatch:en-primary(en_cjk={en_cjk},zh_cjk={zh_cjk})")
+    elif track == "zh-primary":
+        if not readme_main.is_file():
+            violations.append("missing_readme:README.md")
+        if not readme_en.is_file():
+            violations.append("missing_readme:README.en.md")
+        if readme_zh.exists():
+            violations.append("stale_duplicate_readme:README.zh-CN.md")
+        if readme_main.is_file() and readme_en.is_file():
+            active_readmes.extend([readme_main, readme_en])
+            zh_text = readme_main.read_text(encoding="utf-8", errors="replace")
+            en_text = readme_en.read_text(encoding="utf-8", errors="replace")
+            if "README.en.md" not in zh_text:
+                violations.append("missing_lang_switch:README.md->README.en.md")
+            if "README.md" not in en_text:
+                violations.append("missing_lang_switch:README.en.md->README.md")
+            zh_cjk = len(CJK_CHAR_RE.findall(zh_text))
+            en_cjk = len(CJK_CHAR_RE.findall(en_text))
+            if zh_cjk < 30 or zh_cjk <= en_cjk:
+                violations.append(f"language_mismatch:zh-primary(zh_cjk={zh_cjk},en_cjk={en_cjk})")
+    else:
+        violations.append(f"unknown_language_track:{track}")
+
+    for rm in active_readmes:
+        text = rm.read_text(encoding="utf-8", errors="replace")
+        refs = _extract_local_image_refs(text)
+        for rel_ref in refs:
+            if not (repo_dir / rel_ref).is_file():
+                violations.append(f"broken_image:{rm.name}:{rel_ref}")
+            elif kind == "project" and not rel_ref.lower().endswith(".webp"):
+                violations.append(f"non_webp_readme_image:{rm.name}:{rel_ref}")
+        if kind == "project":
+            if "<picture>" not in text:
+                violations.append(f"missing_picture_tag:{rm.name}")
+            img_tags = re.findall(r"<img\b[^>]*>", text, flags=re.IGNORECASE)
+            logo_widths: list[str] = []
+            for tag in img_tags:
+                if any(k in tag.lower() for k in ("logo", "icon", "标志")):
+                    wm = re.search(r'\bwidth=["\'](\d+)["\']', tag, flags=re.IGNORECASE)
+                    if wm:
+                        logo_widths.append(wm.group(1))
+            if not logo_widths:
+                violations.append(f"missing_logo_width:{rm.name}")
+            elif any(w != "132" for w in logo_widths):
+                violations.append(f"non_standard_logo_width:{rm.name}:{','.join(logo_widths)}")
+            if not re.search(r'width=["\']100%["\']', text):
+                violations.append(f"missing_full_width_overview:{rm.name}")
+
+    lic_path = repo_dir / "LICENSE"
+    if not lic_path.is_file():
+        violations.append("missing_file:LICENSE")
+    else:
+        lic_text = lic_path.read_text(encoding="utf-8", errors="replace")
+        if expected_license == "Apache-2.0":
+            if "Apache License" not in lic_text or "Version 2.0, January 2004" not in lic_text:
+                violations.append("license_content_mismatch:Apache-2.0")
+            if "   Copyright [yyyy] [name of copyright owner]" not in lic_text:
+                violations.append("apache_license_appendix_modified:breaks_github_spdx_badge")
+            notice_path = repo_dir / "NOTICE"
+            if not notice_path.is_file() or not notice_path.read_text(encoding="utf-8", errors="replace").strip():
+                violations.append("missing_file:NOTICE")
+        elif expected_license == "MIT":
+            if "Permission is hereby granted, free of charge" not in lic_text:
+                violations.append("license_content_mismatch:MIT")
+        elif expected_license.startswith("GPL"):
+            if "GNU GENERAL PUBLIC LICENSE" not in lic_text.upper():
+                violations.append(f"license_content_mismatch:{expected_license}")
+
+    if kind == "project" and not (repo_dir / "AGENTS.md").is_file():
+        violations.append("missing_file:AGENTS.md")
+
+    if visibility == "public" and kind == "project":
+        if not (repo_dir / "SECURITY.md").is_file():
+            violations.append("missing_file:SECURITY.md")
+        wf_dir = repo_dir / ".github" / "workflows"
+        workflows = (
+            [p for p in wf_dir.iterdir() if p.is_file() and p.suffix in {".yml", ".yaml"}]
+            if wf_dir.is_dir()
+            else []
+        )
+        if not workflows:
+            violations.append("missing_ci_workflow:.github/workflows/*.yml")
+
+    if visibility == "public":
+        scan_candidates: list[Path] = []
+        for top_name in ("README.md", "README.zh-CN.md", "README.en.md", "AGENTS.md", "SECURITY.md", "CONTRIBUTING.md", "NOTICE"):
+            cand = repo_dir / top_name
+            if cand.is_file():
+                scan_candidates.append(cand)
+        wf_dir = repo_dir / ".github" / "workflows"
+        if wf_dir.is_dir():
+            scan_candidates.extend(sorted(p for p in wf_dir.iterdir() if p.is_file() and p.suffix in {".yml", ".yaml"}))
+        for doc_path in scan_candidates:
+            doc_text = doc_path.read_text(encoding="utf-8", errors="replace")
+            rel_doc = str(doc_path.relative_to(repo_dir))
+            for m in HOME_PATH_LEAK_RE.finditer(doc_text):
+                if m.group(1).lower() not in ALLOWED_PUBLIC_HOME_USERS:
+                    violations.append(f"personal_path_disclosure:{rel_doc}:{m.group(0)}")
+                    break
+            for priv_slug in sorted(private_slugs):
+                if priv_slug and re.search(rf"(?<![A-Za-z0-9_-]){re.escape(priv_slug)}(?![A-Za-z0-9_-])", doc_text):
+                    violations.append(f"private_repo_name_disclosure:{rel_doc}:{priv_slug}")
+
+    github_meta: dict[str, Any] | None = None
+    if check_github:
+        try:
+            gh_data = call_with_transient_retry(
+                lambda: run_json(
+                    [
+                        "gh",
+                        "repo",
+                        "view",
+                        repo_full,
+                        "--json",
+                        "description,repositoryTopics,licenseInfo,isPrivate",
+                    ]
+                )
+            )
+            if isinstance(gh_data, dict):
+                is_priv = bool(gh_data.get("isPrivate"))
+                desc = str(gh_data.get("description") or "").strip()
+                raw_topics = gh_data.get("repositoryTopics") or []
+                topics = [
+                    str(t.get("name"))
+                    for t in raw_topics
+                    if isinstance(t, dict) and t.get("name")
+                ]
+                lic_info = gh_data.get("licenseInfo") if isinstance(gh_data.get("licenseInfo"), dict) else {}
+                spdx_id = str(lic_info.get("spdxId") or "")
+                github_meta = {
+                    "is_private": is_priv,
+                    "spdx_id": spdx_id,
+                    "topics_count": len(topics),
+                    "has_description": bool(desc),
+                }
+                if is_priv != (visibility == "private"):
+                    violations.append(f"github_visibility_mismatch:expected_{visibility}")
+                if visibility == "public":
+                    if expected_license == "Apache-2.0" and spdx_id != "Apache-2.0":
+                        violations.append(f"github_spdx_mismatch:expected_Apache-2.0_got_{spdx_id or 'NONE'}")
+                    elif expected_license == "MIT" and spdx_id != "MIT":
+                        violations.append(f"github_spdx_mismatch:expected_MIT_got_{spdx_id or 'NONE'}")
+                    elif expected_license.startswith("GPL") and not spdx_id.startswith("GPL"):
+                        violations.append(f"github_spdx_mismatch:expected_GPL_got_{spdx_id or 'NONE'}")
+                    if kind == "project":
+                        if not desc:
+                            violations.append("github_missing_description")
+                        if len(topics) < 5:
+                            violations.append(f"github_insufficient_topics:{len(topics)}<5")
+        except CommandFailure as exc:
+            violations.append(f"github_probe_error:{exc.returncode}")
+
+    result: dict[str, Any] = {
+        "repo": repo_full,
+        "slug": slug,
+        "visibility": visibility,
+        "kind": kind,
+        "language_track": track,
+        "license": expected_license,
+        "target_dir": str(repo_dir),
+        "ok": len(violations) == 0,
+        "violations": violations,
+    }
+    if github_meta is not None:
+        result["github"] = github_meta
+    return result
+
+
+def audit_repo_standard(
+    registry: dict[str, Any],
+    workspace_root: Path,
+    *,
+    target_map: dict[str, Any] | None = None,
+    selected_repos: Sequence[str] = (),
+    check_github: bool = False,
+    workers: int = 8,
+) -> dict[str, Any]:
+    """Deterministically verify repositories against opl_repo_standard.v1."""
+    entries = [e for e in (registry.get("repositories") or []) if isinstance(e, dict)]
+    private_slugs = {
+        str(e.get("slug") or "")
+        for e in entries
+        if str(e.get("visibility") or "") == "private" and e.get("slug")
+    }
+    if selected_repos:
+        wanted = {r.strip() for r in selected_repos if r.strip()}
+        entries = [
+            e
+            for e in entries
+            if str(e.get("slug") or "") in wanted or str(e.get("repo") or "") in wanted
+        ]
+
+    tmap = target_map or {}
+
+    def resolve_dir(entry: dict[str, Any]) -> Path:
+        slug = str(entry.get("slug") or "")
+        override = tmap.get(slug)
+        if isinstance(override, dict) and override.get("target_dir"):
+            return Path(str(override["target_dir"])).expanduser()
+        if isinstance(override, str) and override:
+            return Path(override).expanduser()
+        return workspace_root / str(entry.get("local_dir") or slug)
+
+    results_by_slug: dict[str, dict[str, Any]] = {}
+    max_workers = max(1, min(workers, len(entries) or 1))
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        fmap = {
+            pool.submit(
+                _audit_single_repo_standard,
+                entry,
+                resolve_dir(entry),
+                private_slugs,
+                check_github=check_github,
+            ): str(entry.get("slug") or idx)
+            for idx, entry in enumerate(entries)
+        }
+        for fut in as_completed(fmap):
+            results_by_slug[fmap[fut]] = fut.result()
+
+    ordered = [results_by_slug[str(e.get("slug") or i)] for i, e in enumerate(entries)]
+    passing = sum(1 for r in ordered if r["ok"])
+    total_violations = sum(len(r["violations"]) for r in ordered)
+    by_track: dict[str, int] = {}
+    for r in ordered:
+        tr = str(r.get("language_track") or "")
+        by_track[tr] = by_track.get(tr, 0) + 1
+
+    return {
+        "schema": STANDARD_AUDIT_SCHEMA,
+        "standard_version": registry.get("standard_version", "opl_repo_standard.v1"),
+        "observed_at": utc_now(),
+        "check_github": check_github,
+        "summary": {
+            "total_repositories": len(ordered),
+            "passing_repositories": passing,
+            "failing_repositories": len(ordered) - passing,
+            "total_violations": total_violations,
+            "by_language_track": by_track,
+        },
+        "repositories": ordered,
+    }
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -1177,6 +1511,30 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         write_json(res, "-")
         return 0
+
+    if args.command == "audit-standard":
+        reg_path = Path(
+            require_arg(args.registry or cfg.get("standard_registry_path"), "registry or standard_registry_path")
+        ).expanduser()
+        registry = json.loads(reg_path.read_text(encoding="utf-8"))
+        default_ws = (cfg.get("workspace_roots") or [str(Path.home() / "workspace")])[0]
+        ws_root = Path(args.workspace_root or default_ws).expanduser()
+        target_map = (
+            json.loads(Path(args.target_map).expanduser().read_text(encoding="utf-8"))
+            if args.target_map
+            else None
+        )
+        workers = args.workers or int(cfg.get("workers") or 8)
+        report = audit_repo_standard(
+            registry,
+            ws_root,
+            target_map=target_map,
+            selected_repos=args.repo,
+            check_github=args.check_github,
+            workers=workers,
+        )
+        write_json(report, args.output)
+        return 0 if report["summary"]["total_violations"] == 0 else 1
 
     return 2
 
