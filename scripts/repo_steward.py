@@ -31,6 +31,9 @@ DATE_PREFIX_RE = re.compile(r"^(\d{8})(?:$|[^0-9].*)")
 CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
 IMG_SRC_RE = re.compile(r"""(?:src|srcset)=["']([^"']+)["']""")
 MD_IMG_RE = re.compile(r"""!\[[^\]]*\]\(([^)]+)\)""")
+FENCED_CODE_RE = re.compile(r"```[\s\S]*?```")
+HTML_TAG_PAIR_RE = re.compile(r"<(p|td|th|sub|sup|h[1-6])\b[^>]*>((?:(?!</\1>)[\s\S])*?)</\1>", re.IGNORECASE)
+RAW_INLINE_MD_RE = re.compile(r"(\*\*[^*\n]+\*\*|`[^`\n]+`)")
 HOME_PATH_LEAK_RE = re.compile(r"/(?:Users|home)/([A-Za-z0-9._-]+)/")
 ALLOWED_PUBLIC_HOME_USERS = frozenset(
     {"runner", "alice", "bob", "user", "username", "example", "developer", "operator", "admin", "ubuntu", "debian", "root"}
@@ -1058,15 +1061,27 @@ def build_parser() -> argparse.ArgumentParser:
 
 def _extract_local_image_refs(markdown_text: str) -> list[str]:
     refs: list[str] = []
-    for raw in IMG_SRC_RE.findall(markdown_text):
-        part = raw.strip().split()[0]
-        if part and not part.startswith(("http://", "https://", "data:", "#")):
-            refs.append(part.lstrip("./"))
-    for raw in MD_IMG_RE.findall(markdown_text):
-        part = raw.strip().split()[0]
-        if part and not part.startswith(("http://", "https://", "data:", "#")):
-            refs.append(part.lstrip("./"))
+    for pattern in (IMG_SRC_RE, MD_IMG_RE):
+        for raw in pattern.findall(markdown_text):
+            part = raw.strip().split()[0].split("#")[0].split("?")[0]
+            if part and not part.startswith(("http://", "https://", "data:", "#")) and ":" not in part:
+                norm = Path(os.path.normpath(part)).as_posix()
+                if norm and norm != ".":
+                    refs.append(norm)
     return refs
+
+
+def _find_unrendered_markdown_in_html(markdown_text: str) -> list[str]:
+    stripped = FENCED_CODE_RE.sub("", markdown_text)
+    hits: list[str] = []
+    for match in HTML_TAG_PAIR_RE.finditer(stripped):
+        tag = match.group(1).lower()
+        inner = match.group(2)
+        if "\n\n" in inner.replace("\r\n", "\n") or re.search(r"\n[ \t]+\n", inner):
+            continue
+        if RAW_INLINE_MD_RE.search(inner):
+            hits.append(tag)
+    return hits
 
 
 def _audit_single_repo_standard(
@@ -1152,14 +1167,30 @@ def _audit_single_repo_standard(
     else:
         violations.append(f"unknown_language_track:{track}")
 
+    tracked_files: set[str] | None = None
+    if (repo_dir / ".git").exists():
+        ls_proc = subprocess.run(
+            ["git", "-C", str(repo_dir), "ls-files"],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        if ls_proc.returncode == 0:
+            tracked_files = set(ls_proc.stdout.splitlines())
+
     for rm in active_readmes:
         text = rm.read_text(encoding="utf-8", errors="replace")
+        for html_tag in _find_unrendered_markdown_in_html(text):
+            violations.append(f"unrendered_markdown_in_html:{rm.name}:{html_tag}")
         refs = _extract_local_image_refs(text)
         for rel_ref in refs:
             if not (repo_dir / rel_ref).is_file():
                 violations.append(f"broken_image:{rm.name}:{rel_ref}")
-            elif kind == "project" and not rel_ref.lower().endswith(".webp"):
-                violations.append(f"non_webp_readme_image:{rm.name}:{rel_ref}")
+            else:
+                if tracked_files is not None and rel_ref not in tracked_files:
+                    violations.append(f"untracked_readme_image:{rm.name}:{rel_ref}")
+                if kind == "project" and not rel_ref.lower().endswith(".webp"):
+                    violations.append(f"non_webp_readme_image:{rm.name}:{rel_ref}")
         if kind == "project":
             if "<picture>" not in text:
                 violations.append(f"missing_picture_tag:{rm.name}")

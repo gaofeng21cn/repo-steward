@@ -405,6 +405,67 @@ class RepoStewardTests(unittest.TestCase):
             self.assertIn("private_repo_name_disclosure:AGENTS.md:internal-vault", pub_res["violations"])
             self.assertIn("apache_license_appendix_modified:breaks_github_spdx_badge", pub_res["violations"])
 
+    def test_audit_repo_standard_catches_untracked_git_images_and_html_markdown_traps(self) -> None:
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            repo_dir = ws / "git-sample"
+            (repo_dir / "assets" / "branding").mkdir(parents=True)
+            (repo_dir / ".github" / "workflows").mkdir(parents=True)
+            for fn in ("logo.webp", "overview.webp"):
+                (repo_dir / "assets" / "branding" / fn).write_bytes(b"RIFFxxxxWEBP")
+            # HTML <td ...> WITH blank lines allows CommonMark bold, whereas <p> WITHOUT blank lines traps `code`
+            (repo_dir / "README.md").write_text(
+                '<p align="center"><picture><img src="assets/branding/logo.webp" alt="Logo" width="132" /></picture></p>\n'
+                '<p align="center"><a href="./README.zh-CN.md">中文</a></p>\n'
+                '<p align="center">Shared `web/` core</p>\n'
+                '<table><tr><td width="50%">\n\n**Valid CommonMark bold after blank line**\n\n</td></tr></table>\n'
+                '<picture><img src="assets/branding/overview.webp" alt="Overview" width="100%" /></picture>\n',
+                encoding="utf-8",
+            )
+            (repo_dir / "README.zh-CN.md").write_text(
+                '<picture><img src="assets/branding/logo.webp" alt="Logo" width="132" /></picture>\n'
+                '<a href="./README.md">English</a>\n'
+                '<picture><img src="assets/branding/overview.webp" alt="Overview" width="100%" /></picture>\n'
+                "面向全球开发者的跨平台统一运行时与协议契约框架，支持完整的零溢出双态视觉规范与确定性自动化测试。\n",
+                encoding="utf-8",
+            )
+            (repo_dir / "LICENSE").write_text(
+                "Apache License\nVersion 2.0, January 2004\n   Copyright [yyyy] [name of copyright owner]\n",
+                encoding="utf-8",
+            )
+            (repo_dir / "NOTICE").write_text("Copyright 2026 Example\n", encoding="utf-8")
+            (repo_dir / "AGENTS.md").write_text("# Agents\n", encoding="utf-8")
+            (repo_dir / "SECURITY.md").write_text("# Security\n", encoding="utf-8")
+            (repo_dir / ".github" / "workflows" / "ci.yml").write_text("name: CI\n", encoding="utf-8")
+
+            subprocess.run(["git", "init", str(repo_dir)], check=True, capture_output=True)
+            # Track logo.webp, leave overview.webp untracked on disk
+            subprocess.run(["git", "-C", str(repo_dir), "add", "assets/branding/logo.webp", "README.md"], check=True, capture_output=True)
+
+            registry = {
+                "standard_version": "opl_repo_standard.v1",
+                "repositories": [
+                    {
+                        "repo": "example/git-sample",
+                        "slug": "git-sample",
+                        "local_dir": "git-sample",
+                        "visibility": "public",
+                        "kind": "project",
+                        "language_track": "en-primary",
+                        "license": "Apache-2.0",
+                    }
+                ],
+            }
+            report = rs.audit_repo_standard(registry, ws)
+            violations = report["repositories"][0]["violations"]
+            self.assertIn("untracked_readme_image:README.md:assets/branding/overview.webp", violations)
+            self.assertIn("unrendered_markdown_in_html:README.md:p", violations)
+            self.assertNotIn("unrendered_markdown_in_html:README.md:td", violations)
+            self.assertNotIn("untracked_readme_image:README.md:assets/branding/logo.webp", violations)
+
 
 if __name__ == "__main__":
     unittest.main()
+
