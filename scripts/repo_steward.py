@@ -22,6 +22,7 @@ from typing import Any, Callable, Sequence
 SNAPSHOT_SCHEMA = "repo-steward.snapshot.v1"
 FOLD_SCHEMA = "repo-steward.fold.v1"
 STANDARD_AUDIT_SCHEMA = "repo-steward.standard-audit.v1"
+REVIEW_CHECKS_SCHEMA = "repo-steward.review-checks.v1"
 DEFAULT_CONFIG_PATH = Path.home() / ".config" / "repo-steward" / "config.json"
 DEFAULT_RETENTION_DAYS = 14
 DEFAULT_MEMORY_MAX_BYTES = 12288
@@ -659,6 +660,416 @@ def slugify_repo(repo: str) -> str:
     return repo.replace("/", "__")
 
 
+_CODE_FILE_SUFFIXES: frozenset[str] = frozenset(
+    {".py", ".ts", ".tsx", ".js", ".mjs", ".cjs", ".swift", ".go", ".rs", ".java", ".kt", ".rb", ".sh"}
+)
+_DIFF_HUNK_HEADER_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+_TERMINAL_STATES_PAT = r"(?:completed|succeeded|cancelled|canceled|aborted|archived|closed|expired|revoked|superseded)"
+_ACTIVE_STATES_PAT = r"(?:pending|queued|running|active|in_progress|retrying|leased|processing)"
+_TERMINAL_MAP_REGRESSION_RE = re.compile(
+    rf"""["'.]?\b{_TERMINAL_STATES_PAT}\b["']?\s*:\s*[\[{{"'][^\n#]*\b{_ACTIVE_STATES_PAT}\b""",
+    re.IGNORECASE,
+)
+_TERMINAL_BRANCH_GUARD_RE = re.compile(
+    rf"""\b(?:state|status|phase)\b[^\n#]*(?:==|\bin\b|\bcase\b)[^\n#]*\b{_TERMINAL_STATES_PAT}\b""",
+    re.IGNORECASE,
+)
+_NEGATED_GUARD_RE = re.compile(r"(?:!=|\bnot\s+in\b)")
+_ACTIVE_STATE_ASSIGN_RE = re.compile(
+    rf"""\b(?:state|status|phase)\b\s*=\s*["'.]?\b{_ACTIVE_STATES_PAT}\b""",
+    re.IGNORECASE,
+)
+_EPOCH_RESET_GUARD_RE = re.compile(
+    r"\b(?:epoch|generation|attempt|new_run|reopen|fork|clone|reset_run)\b",
+    re.IGNORECASE,
+)
+_BOOL_LIFECYCLE_FLAG_RE = re.compile(
+    r"\b((?:is|has)_(?:pending|queued|running|active|paused|retrying|closing|completed|succeeded|failed|cancelled|canceled|archived|leased|expired)"
+    r"|(?:is|has)(?:Pending|Queued|Running|Active|Paused|Retrying|Closing|Completed|Succeeded|Failed|Cancelled|Canceled|Archived|Leased|Expired))\b\s*(?::|=)"
+)
+_EXPLICIT_STATE_DECL_RE = re.compile(
+    r"\b(?:enum\s+\w*(?:State|Status|Phase)|(?:state|status|phase)\s*(?::|=)\s*[\"'.A-Za-z_])"
+)
+_DIRECT_TRUNC_WRITE_RE = re.compile(
+    r"(?:\.(?:write_text|write_bytes)\s*\("
+    r"|\b(?:writeFileSync|os\.WriteFile|ioutil\.WriteFile)\s*\("
+    r"|\b(?:fs|fsPromises|promises)\.writeFile\s*\("
+    r"|\batomically:\s*false\b"
+    r"|\bopen\s*\([^)\n]*,\s*[\"']w[\"'])"
+)
+_STATE_TARGET_HINT_RE = re.compile(
+    r"(?:state|config|manifest|ledger|cursor|watermark|checkpoint|registry|session|snapshot|lease|store|policy|preferences"
+    r"|\.(?:json|toml|plist|ya?ml)\b)",
+    re.IGNORECASE,
+)
+_ATOMIC_WRITE_GUARD_RE = re.compile(
+    r"(?:NamedTemporaryFile|os\.replace|fs\.rename|renameSync|atomically:\s*true"
+    r"|_write_text_atomic|write_atomic|atomic_write|atomicWrite|writeJsonAtomic"
+    r"|\.tmp\b|temp_path|tmp_path)"
+)
+_STATE_READ_RE = re.compile(
+    r"(?:\.(?:read_text|read_bytes)\s*\(|\breadFile(?:Sync)?\s*\(|\bjson\.loads\s*\(|\bJSON\.parse\s*\()"
+)
+_ASYNC_SUSPEND_RE = re.compile(
+    r"(?:\bawait\b|\bsubprocess\.|\bfetch\s*\(|\btime\.sleep\s*\(|\basyncio\.sleep\s*\()"
+)
+_STATE_WRITE_ANY_RE = re.compile(
+    r"(?:\.(?:write_text|write_bytes)\s*\(|\bwriteFile(?:Sync)?\s*\(|\bos\.replace\s*\(|_write_text_atomic|write_atomic|atomicWrite)"
+)
+_CONCURRENCY_GUARD_RE = re.compile(
+    r"(?:\bflock\b|\bfcntl\b|\bLock\b|\block\b|BEGIN\s+IMMEDIATE|\bexpected_|\bversion\b|\bepoch\b|\bcas\b|compare_and_swap|\betag\b)",
+    re.IGNORECASE,
+)
+_WATERMARK_OR_REAP_RE = re.compile(
+    r"(?:\b(?:cursor|watermark|last_applied|applied_version)\b\s*[+\-]?=|\back\s*\("
+    r"|\.(?:unlink|removeItem)\s*\(|\bos\.(?:remove|unlink)\s*\(|\bshutil\.rmtree\s*\(|\bfs\.rm(?:Sync)?\s*\()"
+)
+_TEMP_CLEANUP_HINT_RE = re.compile(r"\b(?:tmp|temp|staging_tmp|scratch)\b", re.IGNORECASE)
+_DURABLE_SINK_WRITE_RE = re.compile(
+    r"(?:\bos\.replace\s*\(|_write_text_atomic|write_atomic|atomicWrite|\.(?:write_text|write_bytes)\s*\("
+    r"|\bwriteFile(?:Sync)?\s*\(|\bcommit\s*\(|\bupload|\bsave\s*\()"
+)
+_READBACK_VERIFY_HINT_RE = re.compile(
+    r"(?:\breadback\b|\bverified\b|\breceipt\b|\bexists\s*\(|\bis_file\s*\(|\bsha256\b|\bstat\s*\()",
+    re.IGNORECASE,
+)
+_EXCEPT_OR_CATCH_RE = re.compile(r"^\s*(?:except\b|catch\s*\()")
+_TERMINAL_SUCCESS_ASSIGN_RE = re.compile(
+    r"\b(?:state|status|phase)\b\s*=\s*[\"'.]?\b(?:completed|succeeded)\b",
+    re.IGNORECASE,
+)
+_STATEFUL_CODE_SIGNAL_RE = re.compile(
+    r"(?:\bos\.replace\s*\(|\bos\.fsync\s*\(|\bflock\b|BEGIN\s+IMMEDIATE|\btransitions\b|\bstate_machine\b"
+    r"|\bwatermark\b|\blease_until\b|\blease_expires\b|\bpartial_[a-z_]+\b|\bexpected_epoch\b|\bexpected_version\b)",
+    re.IGNORECASE,
+)
+_ADVERSARIAL_CONCURRENCY_TEST_RE = re.compile(
+    r"(?:concurrent|race|(?<![A-Za-z])cas(?![A-Za-z])|lock|conflict|stale_epoch|version_mismatch|parallel)",
+    re.IGNORECASE,
+)
+_ADVERSARIAL_RESUME_TEST_RE = re.compile(
+    r"(?:resume|idempoten|interrupted|partial_|lease|timeout|crash|recover|retry)",
+    re.IGNORECASE,
+)
+_ADVERSARIAL_TERMINAL_TEST_RE = re.compile(
+    r"(?:terminal|late_event|out_of_order|zombie|resurrect|monotonic|tombstone|after_cancel|after_complete)",
+    re.IGNORECASE,
+)
+
+
+def _is_test_file_path(rel_path: str) -> bool:
+    norm = rel_path.replace("\\", "/").lstrip("./")
+    parts = [p.lower() for p in norm.split("/") if p]
+    if any(p in {"test", "tests", "__tests__", "spec", "specs"} or p.endswith("tests") for p in parts[:-1]):
+        return True
+    name = Path(norm).name
+    lower_name = name.lower()
+    return (
+        lower_name.startswith("test_")
+        or "_test." in lower_name
+        or ".test." in lower_name
+        or ".spec." in lower_name
+        or name.endswith("Tests.swift")
+    )
+
+
+def _is_ignorable_added_line(text: str) -> bool:
+    stripped = text.strip()
+    if not stripped or stripped.startswith(("#", "//", "/*", "*", '"""', "'''")):
+        return True
+    if "re.compile(" in stripped or stripped.startswith(('r"', "r'", 'rf"', "rf'")):
+        return True
+    return False
+
+
+def _parse_unified_diff(diff_text: str) -> list[dict[str, Any]]:
+    files: list[dict[str, Any]] = []
+    current_file: dict[str, Any] | None = None
+    current_hunk: list[tuple[int, str]] | None = None
+    new_line_no = 0
+
+    for raw_line in diff_text.splitlines():
+        if raw_line.startswith("diff --git "):
+            parts = raw_line.split()
+            b_path = parts[-1][2:] if len(parts) >= 4 and parts[-1].startswith("b/") else parts[-1]
+            current_file = {"path": b_path, "deleted": False, "hunks": []}
+            files.append(current_file)
+            current_hunk = None
+            continue
+        if raw_line.startswith("+++ "):
+            target = raw_line[4:].strip()
+            if target == "/dev/null":
+                if current_file is not None:
+                    current_file["deleted"] = True
+            else:
+                clean_path = target[2:] if target.startswith("b/") else target
+                if current_file is None:
+                    current_file = {"path": clean_path, "deleted": False, "hunks": []}
+                    files.append(current_file)
+                else:
+                    current_file["path"] = clean_path
+            continue
+        if raw_line.startswith("--- "):
+            continue
+        hunk_match = _DIFF_HUNK_HEADER_RE.match(raw_line)
+        if hunk_match:
+            if current_file is None:
+                current_file = {"path": "<unknown>", "deleted": False, "hunks": []}
+                files.append(current_file)
+            new_line_no = int(hunk_match.group(1))
+            current_hunk = []
+            current_file["hunks"].append(current_hunk)
+            continue
+        if current_hunk is None:
+            continue
+        if raw_line.startswith("+") and not raw_line.startswith("+++"):
+            current_hunk.append((new_line_no, raw_line[1:]))
+            new_line_no += 1
+        elif raw_line.startswith("-") and not raw_line.startswith("---"):
+            continue
+        elif not raw_line.startswith("\\"):
+            new_line_no += 1
+
+    return [f for f in files if not f.get("deleted") and f.get("path") != "/dev/null"]
+
+
+def audit_code_review_diff(diff_text: str) -> dict[str, Any]:
+    """Audit a unified diff against explicit state-machine and concurrent persistence rules (SM-R1..SM-R4)."""
+    parsed_files = _parse_unified_diff(diff_text)
+    findings: list[dict[str, Any]] = []
+    files_changed: list[str] = []
+    test_files_changed: list[str] = []
+    stateful_files_changed: list[str] = []
+    test_added_chunks: list[str] = []
+
+    def add_finding(rule_id: str, severity: str, path: str, line_no: int, snippet: str, rationale: str) -> None:
+        findings.append(
+            {
+                "rule_id": rule_id,
+                "severity": severity,
+                "file": path,
+                "line": line_no,
+                "snippet": snippet.strip()[:200],
+                "rationale": rationale,
+            }
+        )
+
+    for fentry in parsed_files:
+        path = str(fentry["path"])
+        files_changed.append(path)
+        suffix = Path(path).suffix.lower()
+        is_test = _is_test_file_path(path)
+        if is_test:
+            test_files_changed.append(path)
+            for hunk in fentry["hunks"]:
+                for _ln, txt in hunk:
+                    test_added_chunks.append(txt)
+            continue
+
+        if suffix not in _CODE_FILE_SUFFIXES:
+            continue
+
+        file_is_stateful = False
+        bool_flags_seen: dict[str, tuple[int, str]] = {}
+        has_explicit_state_decl = False
+
+        for hunk in fentry["hunks"]:
+            active_lines = [(ln, txt) for ln, txt in hunk if not _is_ignorable_added_line(txt)]
+            if not active_lines:
+                continue
+            hunk_joined = "\n".join(txt for _ln, txt in active_lines)
+            if _STATEFUL_CODE_SIGNAL_RE.search(hunk_joined):
+                file_is_stateful = True
+            if _EXPLICIT_STATE_DECL_RE.search(hunk_joined):
+                has_explicit_state_decl = True
+
+            has_epoch_guard = bool(_EPOCH_RESET_GUARD_RE.search(hunk_joined))
+            for idx, (ln, txt) in enumerate(active_lines):
+                for m_flag in _BOOL_LIFECYCLE_FLAG_RE.finditer(txt):
+                    bool_flags_seen.setdefault(m_flag.group(1), (ln, txt))
+
+                # SM-R1a: Terminal-to-active state regression without explicit epoch/new-run guard
+                if _TERMINAL_MAP_REGRESSION_RE.search(txt) and not has_epoch_guard:
+                    file_is_stateful = True
+                    add_finding(
+                        "SM-R1",
+                        "error",
+                        path,
+                        ln,
+                        txt,
+                        "Terminal state maps back to an active state without an explicit epoch/new-run guard; terminal states must remain monotonically sealed.",
+                    )
+                elif (
+                    _TERMINAL_BRANCH_GUARD_RE.search(txt)
+                    and not _NEGATED_GUARD_RE.search(txt)
+                    and not has_epoch_guard
+                ):
+                    window = [txt] + [active_lines[j][1] for j in range(idx + 1, min(idx + 3, len(active_lines)))]
+                    for offset, cand in enumerate(window):
+                        if _ACTIVE_STATE_ASSIGN_RE.search(cand):
+                            file_is_stateful = True
+                            hit_ln = active_lines[idx + offset][0]
+                            add_finding(
+                                "SM-R1",
+                                "error",
+                                path,
+                                hit_ln,
+                                cand,
+                                "Branch on terminal state reassigns an active non-terminal state without an explicit epoch/new-run reset.",
+                            )
+                            break
+
+            # SM-R2a: In-place truncating write to state/config file without atomic temp+fsync+replace
+            if not _ATOMIC_WRITE_GUARD_RE.search(hunk_joined):
+                for ln, txt in active_lines:
+                    if _DIRECT_TRUNC_WRITE_RE.search(txt) and (
+                        _STATE_TARGET_HINT_RE.search(txt) or _STATE_TARGET_HINT_RE.search(path)
+                    ):
+                        file_is_stateful = True
+                        add_finding(
+                            "SM-R2",
+                            "error",
+                            path,
+                            ln,
+                            txt,
+                            "Direct truncating write on state/config target without sibling temp file + fsync + atomic replace.",
+                        )
+                        break
+
+            # SM-R2b: Read-modify-write across async/subprocess/network boundary without lock or CAS
+            read_idx = next((i for i, (_ln, t) in enumerate(active_lines) if _STATE_READ_RE.search(t)), None)
+            if read_idx is not None and not _CONCURRENCY_GUARD_RE.search(hunk_joined):
+                suspend_idx = next(
+                    (i for i in range(read_idx, len(active_lines)) if _ASYNC_SUSPEND_RE.search(active_lines[i][1])),
+                    None,
+                )
+                if suspend_idx is not None:
+                    write_idx = next(
+                        (
+                            i
+                            for i in range(suspend_idx, len(active_lines))
+                            if _STATE_WRITE_ANY_RE.search(active_lines[i][1])
+                        ),
+                        None,
+                    )
+                    if write_idx is not None:
+                        file_is_stateful = True
+                        w_ln, w_txt = active_lines[write_idx]
+                        add_finding(
+                            "SM-R2",
+                            "warning",
+                            path,
+                            w_ln,
+                            w_txt,
+                            "Read-modify-write spans an async/external boundary without an exclusive lock, transaction, or version/identity CAS check.",
+                        )
+
+            # SM-R3a: Advancing watermark/cursor/ack or deleting staged source before durable write & verification
+            reap_or_wm_idx = next(
+                (
+                    i
+                    for i, (_ln, t) in enumerate(active_lines)
+                    if _WATERMARK_OR_REAP_RE.search(t) and not _TEMP_CLEANUP_HINT_RE.search(t)
+                ),
+                None,
+            )
+            if reap_or_wm_idx is not None:
+                later_sink_idx = next(
+                    (
+                        i
+                        for i in range(reap_or_wm_idx + 1, len(active_lines))
+                        if _DURABLE_SINK_WRITE_RE.search(active_lines[i][1])
+                    ),
+                    None,
+                )
+                prior_sink = any(
+                    _DURABLE_SINK_WRITE_RE.search(active_lines[i][1]) or _READBACK_VERIFY_HINT_RE.search(active_lines[i][1])
+                    for i in range(0, reap_or_wm_idx)
+                )
+                if later_sink_idx is not None and not prior_sink:
+                    file_is_stateful = True
+                    r_ln, r_txt = active_lines[reap_or_wm_idx]
+                    add_finding(
+                        "SM-R3",
+                        "error",
+                        path,
+                        r_ln,
+                        r_txt,
+                        "Cursor/watermark advance, remote ack, or staged source deletion occurs before durable target persistence and readback verification.",
+                    )
+
+            # SM-R3b: Exception/catch handler masking partial dual-sink write as terminal success
+            for idx, (ln, txt) in enumerate(active_lines):
+                if _EXCEPT_OR_CATCH_RE.search(txt):
+                    for j in range(idx + 1, min(idx + 5, len(active_lines))):
+                        cand_ln, cand_txt = active_lines[j]
+                        if _TERMINAL_SUCCESS_ASSIGN_RE.search(cand_txt) and "partial_" not in hunk_joined:
+                            file_is_stateful = True
+                            add_finding(
+                                "SM-R3",
+                                "error",
+                                path,
+                                cand_ln,
+                                cand_txt,
+                                "Error handler marks operation as terminal completed/succeeded instead of recording a re-entrant partial_* or failed state.",
+                            )
+                            break
+
+        if len(bool_flags_seen) >= 3 and not has_explicit_state_decl:
+            file_is_stateful = True
+            first_flag = next(iter(bool_flags_seen.values()))
+            flag_list = ", ".join(sorted(bool_flags_seen)[:5])
+            add_finding(
+                "SM-R1",
+                "warning",
+                path,
+                first_flag[0],
+                first_flag[1],
+                f"Multiple boolean lifecycle flags ({flag_list}) introduced without a single explicit state field/enum.",
+            )
+
+        if file_is_stateful:
+            stateful_files_changed.append(path)
+
+    joined_tests = "\n".join(test_added_chunks)
+    adversarial_signals = {
+        "concurrency_or_cas": bool(_ADVERSARIAL_CONCURRENCY_TEST_RE.search(joined_tests)),
+        "interrupted_resume_or_lease": bool(_ADVERSARIAL_RESUME_TEST_RE.search(joined_tests)),
+        "post_terminal_late_event": bool(_ADVERSARIAL_TERMINAL_TEST_RE.search(joined_tests)),
+    }
+
+    if stateful_files_changed and not test_files_changed:
+        add_finding(
+            "SM-R4",
+            "warning",
+            stateful_files_changed[0],
+            1,
+            stateful_files_changed[0],
+            "Stateful lifecycle or concurrent persistence code changed without accompanying adversarial regression tests (concurrent contention/CAS, interrupted resume/lease, and post-terminal late events).",
+        )
+
+    by_rule: dict[str, int] = {"SM-R1": 0, "SM-R2": 0, "SM-R3": 0, "SM-R4": 0}
+    for item in findings:
+        rid = str(item["rule_id"])
+        by_rule[rid] = by_rule.get(rid, 0) + 1
+
+    return {
+        "schema": REVIEW_CHECKS_SCHEMA,
+        "observed_at": utc_now(),
+        "ok": len(findings) == 0,
+        "summary": {
+            "files_changed": len(files_changed),
+            "stateful_files_changed": stateful_files_changed,
+            "test_files_changed": test_files_changed,
+            "findings_count": len(findings),
+            "by_rule": by_rule,
+            "adversarial_test_signals": adversarial_signals,
+            "requires_manual_state_audit": bool(stateful_files_changed or findings),
+        },
+        "findings": findings,
+    }
+
+
 def fetch_pr_context(repo: str, number: int, out_dir: Path, diff_max_bytes: int) -> dict[str, Any]:
     obj_dir = out_dir / "objects" / slugify_repo(repo) / f"pr-{number}"
     obj_dir.mkdir(parents=True, exist_ok=True)
@@ -676,13 +1087,16 @@ def fetch_pr_context(repo: str, number: int, out_dir: Path, diff_max_bytes: int)
     write_json(comments, str(obj_dir / "comments.json"))
     write_json(reviews, str(obj_dir / "reviews.json"))
     write_json(review_comments, str(obj_dir / "review-comments.json"))
-    (obj_dir / "diff.patch").write_text(diff_text, encoding="utf-8")
+    _write_text_atomic(obj_dir / "diff.patch", diff_text)
+    review_checks = audit_code_review_diff(diff_text)
+    write_json(review_checks, str(obj_dir / "review-checks.json"))
     return {
         "kind": "pr",
         "repo": repo,
         "number": number,
         "dir": str(obj_dir),
         "diff_truncated": truncated,
+        "review_findings": review_checks["summary"]["findings_count"],
     }
 
 
@@ -1055,6 +1469,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_std.add_argument("--check-github", action="store_true", help="Also verify live GitHub SPDX license, topics, and description")
     p_std.add_argument("--workers", type=int)
     p_std.add_argument("--output", default="-")
+
+    p_diff = sub.add_parser(
+        "audit-diff",
+        help="audit a unified diff against explicit state-machine and concurrent persistence review checks (SM-R1..SM-R4)",
+    )
+    add_common(p_diff)
+    p_diff.add_argument("--diff-file", default="-", help="Path to unified diff patch, or '-' to read stdin")
+    p_diff.add_argument("--output", default="-", help="Output path for JSON report, or '-' for stdout")
+    p_diff.add_argument(
+        "--fail-on-findings",
+        action="store_true",
+        help="Exit with code 1 when one or more review findings are detected",
+    )
 
     return root
 
@@ -1553,6 +1980,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         write_json(report, args.output)
         return 0 if report["summary"]["total_violations"] == 0 else 1
+
+    if args.command == "audit-diff":
+        if args.diff_file == "-":
+            diff_text = sys.stdin.read()
+        else:
+            diff_text = Path(args.diff_file).expanduser().read_text(encoding="utf-8", errors="replace")
+        report = audit_code_review_diff(diff_text)
+        write_json(report, args.output)
+        if args.fail_on_findings and report["summary"]["findings_count"] > 0:
+            return 1
+        return 0
 
     return 2
 

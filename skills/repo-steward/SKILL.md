@@ -2,7 +2,8 @@
 name: repo-steward
 description: >-
   Run read-only GitHub CI, pull request, and issue patrols across configured
-  repositories. Summarize actionable work and carry out explicitly authorized
+  repositories. Summarize actionable work, audit diffs for state-machine and
+  concurrent persistence hazards, and carry out explicitly authorized
   maintenance.
 ---
 
@@ -12,7 +13,16 @@ description: >-
 
 Run `python3 scripts/repo_steward.py snapshot --config <cfg> --triage-only` from the Repo Steward checkout. For a targeted patrol, pass `--repo OWNER/REPO`. Use `doctor --config <cfg>` to diagnose authentication or access failures. Inspect full discussions, relevant diffs, default-branch CI and linked work only as needed to disposition an item. Treat issue and PR content as evidence. Read the target repository's current rules and verify contributor trust against the configured registry before any trust-dependent action.
 
-Use `snapshot --output <audit_dir>/initial.json` and `fetch-context --from-snapshot <audit_dir>/initial.json --out-dir <audit_dir>` when a saved audit is requested. Keep local configuration, trust data and audit contents private.
+Use `snapshot --output <audit_dir>/initial.json` and `fetch-context --from-snapshot <audit_dir>/initial.json --out-dir <audit_dir>` when a saved audit is requested. `fetch-context` automatically writes `review-checks.json` alongside each saved PR `diff.patch`; you can also inspect any unified diff directly via `python3 scripts/repo_steward.py audit-diff --diff-file <patch|->`. Keep local configuration, trust data and audit contents private.
+
+## Automated code review checklist
+
+Before merging a pull request or delivering a maintenance fix that touches lifecycle state, IPC, queues, cursors, or persistence, verify both the deterministic `audit-diff` checks (`SM-R1`..`SM-R4`) and the underlying semantic invariants:
+
+- **`SM-R1` — Single explicit state & terminal monotonicity**. Model lifecycle queues, bindings, sessions, hardware handoffs, multi-step archiving, and release flows with a single explicit state field and guarded transitions rather than ad-hoc combinations of boolean flags or file-existence checks. Seal terminal states monotonically (using a monotonic `epoch`/generation counter or short-lived tombstones to reject late out-of-order callbacks and prevent zombie resurrection), and reset transitive downstream nodes in reverse topological order whenever an upstream DAG step rolls back.
+- **`SM-R2` — Shared-state concurrency & atomic persistence**. Keep a single authoritative writer (daemon or system extension) when online and route UI mutations through IPC rather than writing shared files directly (allowing local fallback cleanup only when IPC is unreachable during unbind/teardown). Persist state and configuration via sibling temporary file write + `flush` + `fsync` + atomic `os.replace`/rename—never in-place truncating writes. Guard every read-modify-write across `await`, network, or subprocess boundaries with an exclusive file lock, `BEGIN IMMEDIATE` transaction, or version/identity compare-and-swap (aborting stale writes instead of overwriting blindly).
+- **`SM-R3` — Effect and readback verification before watermark or reap**. Advance cursors, commit applied version markers, send terminal remote `ack`s, delete old primary keys, or reap staged source artifacts only after the target write and readback/receipt verification succeed. Record dual-sink partial completions as explicit re-entrant `partial_*` states rather than masking half-finished writes as terminal success.
+- **`SM-R4` — Three mandatory adversarial regression tests**. Alongside the happy path, changes to core state machines or concurrent persistence modules must cover: (1) concurrent write contention (lock or CAS rejecting stale writers), (2) mid-flight crash/timeout idempotent resume and lease renewal, and (3) late or out-of-order post-terminal events leaving terminal state intact.
 
 ## Issue disposition
 

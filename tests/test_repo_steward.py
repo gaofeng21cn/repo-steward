@@ -465,7 +465,95 @@ class RepoStewardTests(unittest.TestCase):
             self.assertNotIn("unrendered_markdown_in_html:README.md:td", violations)
             self.assertNotIn("untracked_readme_image:README.md:assets/branding/logo.webp", violations)
 
+    def test_audit_code_review_diff_flags_sm_r1_to_sm_r4_hazards(self) -> None:
+        bad_diff = "\n".join(
+            [
+                "diff --git a/src/queue_worker.py b/src/queue_worker.py",
+                "--- a/src/queue_worker.py",
+                "+++ b/src/queue_worker.py",
+                "@@ -10,4 +10,22 @@",
+                '+TRANSITIONS = {"completed": {"running"}, "queued": {"running"}}',
+                "+def process_item(state_path, staged_path):",
+                "+    is_running = True",
+                "+    is_paused = False",
+                "+    is_retrying = False",
+                '+    data = json.loads(state_path.read_text(encoding="utf-8"))',
+                "+    await fetch_remote(data)",
+                "+    staged_path.unlink()",
+                '+    state_path.write_text(json.dumps(data), encoding="utf-8")',
+                "+    try:",
+                "+        sync_secondary_sink(data)",
+                "+    except RuntimeError:",
+                '+        status = "completed"',
+            ]
+        )
+        report = rs.audit_code_review_diff(bad_diff)
+        self.assertFalse(report["ok"])
+        by_rule = report["summary"]["by_rule"]
+        self.assertGreaterEqual(by_rule["SM-R1"], 1)
+        self.assertGreaterEqual(by_rule["SM-R2"], 1)
+        self.assertGreaterEqual(by_rule["SM-R3"], 1)
+        self.assertEqual(by_rule["SM-R4"], 1)
+
+    def test_audit_code_review_diff_accepts_explicit_atomic_cas_with_adversarial_tests(self) -> None:
+        clean_diff = "\n".join(
+            [
+                "diff --git a/src/queue_worker.py b/src/queue_worker.py",
+                "--- a/src/queue_worker.py",
+                "+++ b/src/queue_worker.py",
+                "@@ -10,4 +10,18 @@",
+                '+TRANSITIONS = {"queued": {"running"}, "running": {"partial_synced", "completed"}}',
+                "+def persist_verified(state_path, payload, expected_epoch, staged_path):",
+                "+    with flock_exclusive(state_path):",
+                "+        if payload['epoch'] != expected_epoch:",
+                "+            return False",
+                "+        with tempfile.NamedTemporaryFile('w', dir=state_path.parent, delete=False) as tmp_path:",
+                "+            tmp_path.write(json.dumps(payload))",
+                "+            tmp_path.flush()",
+                "+            os.fsync(tmp_path.fileno())",
+                "+        os.replace(tmp_path.name, state_path)",
+                "+        if state_path.is_file():",
+                "+            staged_path.unlink()",
+                "+        return True",
+                "diff --git a/tests/test_queue_worker.py b/tests/test_queue_worker.py",
+                "--- a/tests/test_queue_worker.py",
+                "+++ b/tests/test_queue_worker.py",
+                "@@ -1,3 +1,12 @@",
+                "+def test_concurrent_cas_and_stale_epoch_rejected():",
+                "+    assert True",
+                "+def test_interrupted_partial_resume_and_lease_renewal():",
+                "+    assert True",
+                "+def test_post_terminal_late_event_monotonic():",
+                "+    assert True",
+            ]
+        )
+        report = rs.audit_code_review_diff(clean_diff)
+        self.assertTrue(report["ok"], report["findings"])
+        self.assertEqual(report["summary"]["findings_count"], 0)
+        signals = report["summary"]["adversarial_test_signals"]
+        self.assertTrue(signals["concurrency_or_cas"])
+        self.assertTrue(signals["interrupted_resume_or_lease"])
+        self.assertTrue(signals["post_terminal_late_event"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            patch_file = Path(tmp) / "sample.patch"
+            patch_file.write_text(bad_diff := (
+                "diff --git a/src/store.py b/src/store.py\n"
+                "--- a/src/store.py\n"
+                "+++ b/src/store.py\n"
+                "@@ -1,2 +1,3 @@\n"
+                "+def save(config_path, raw):\n"
+                "+    config_path.write_text(raw, encoding='utf-8')\n"
+            ), encoding="utf-8")
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = rs.main(["audit-diff", "--diff-file", str(patch_file), "--fail-on-findings"])
+            self.assertEqual(rc, 1)
+            parsed = json.loads(buf.getvalue())
+            self.assertGreaterEqual(parsed["summary"]["by_rule"]["SM-R2"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()
+
 
