@@ -1553,6 +1553,19 @@ def _audit_single_repo_standard(
             violations.append("unexpected_secondary_readme:README.zh-CN.md")
         if readme_en.exists():
             violations.append("unexpected_secondary_readme:README.en.md")
+    elif track == "zh-single":
+        if not readme_main.is_file():
+            violations.append("missing_readme:README.md")
+        else:
+            active_readmes.append(readme_main)
+            zh_text = readme_main.read_text(encoding="utf-8", errors="replace")
+            zh_cjk = len(CJK_CHAR_RE.findall(zh_text))
+            if zh_cjk < 30:
+                violations.append(f"language_mismatch:zh-single(zh_cjk={zh_cjk}<30)")
+        if readme_zh.exists():
+            violations.append("unexpected_secondary_readme:README.zh-CN.md")
+        if readme_en.exists():
+            violations.append("unexpected_secondary_readme:README.en.md")
     elif track == "en-primary":
         if not readme_main.is_file():
             violations.append("missing_readme:README.md")
@@ -1610,15 +1623,16 @@ def _audit_single_repo_standard(
         for html_tag in _find_unrendered_markdown_in_html(text):
             violations.append(f"unrendered_markdown_in_html:{rm.name}:{html_tag}")
         refs = _extract_local_image_refs(text)
+        check_branding = kind == "project" or (kind == "ops" and (bool(refs) or "<picture>" in text))
         for rel_ref in refs:
             if not (repo_dir / rel_ref).is_file():
                 violations.append(f"broken_image:{rm.name}:{rel_ref}")
             else:
                 if tracked_files is not None and rel_ref not in tracked_files:
                     violations.append(f"untracked_readme_image:{rm.name}:{rel_ref}")
-                if kind == "project" and not rel_ref.lower().endswith(".webp"):
+                if check_branding and not rel_ref.lower().endswith(".webp"):
                     violations.append(f"non_webp_readme_image:{rm.name}:{rel_ref}")
-        if kind == "project":
+        if check_branding:
             if "<picture>" not in text:
                 violations.append(f"missing_picture_tag:{rm.name}")
             img_tags = re.findall(r"<img\b[^>]*>", text, flags=re.IGNORECASE)
@@ -1655,10 +1669,10 @@ def _audit_single_repo_standard(
             if "GNU GENERAL PUBLIC LICENSE" not in lic_text.upper():
                 violations.append(f"license_content_mismatch:{expected_license}")
 
-    if kind == "project" and not (repo_dir / "AGENTS.md").is_file():
+    if kind in {"project", "ops"} and not (repo_dir / "AGENTS.md").is_file():
         violations.append("missing_file:AGENTS.md")
 
-    if visibility == "public" and kind == "project":
+    if visibility == "public" and kind in {"project", "ops"}:
         if not (repo_dir / "SECURITY.md").is_file():
             violations.append("missing_file:SECURITY.md")
         wf_dir = repo_dir / ".github" / "workflows"
@@ -1718,7 +1732,7 @@ def _audit_single_repo_standard(
                         violations.append(f"github_spdx_mismatch:expected_MIT_got_{spdx_id or 'NONE'}")
                     elif expected_license.startswith("GPL") and not spdx_id.startswith("GPL"):
                         violations.append(f"github_spdx_mismatch:expected_GPL_got_{spdx_id or 'NONE'}")
-                    if kind == "project":
+                    if kind in {"project", "ops"}:
                         if not desc:
                             violations.append("github_missing_description")
                         if len(topics) < 5:

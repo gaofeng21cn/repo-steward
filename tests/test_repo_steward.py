@@ -465,6 +465,77 @@ class RepoStewardTests(unittest.TestCase):
             self.assertNotIn("unrendered_markdown_in_html:README.md:td", violations)
             self.assertNotIn("untracked_readme_image:README.md:assets/branding/logo.webp", violations)
 
+    def test_audit_repo_standard_supports_zh_single_and_ops_kind(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            ops_lab = ws / "ops-lab"
+            ops_lab.mkdir(parents=True)
+            (ops_lab / "README.md").write_text(
+                "# Ops Lab\n\n本私有仓库用于课题组计算节点、存储集群与带外网络联合运维控制面及日常巡检脚本管理。\n",
+                encoding="utf-8",
+            )
+            (ops_lab / "LICENSE").write_text(
+                "Apache License\nVersion 2.0, January 2004\n   Copyright [yyyy] [name of copyright owner]\n",
+                encoding="utf-8",
+            )
+            (ops_lab / "NOTICE").write_text("Copyright 2026 Example Contributors\n", encoding="utf-8")
+            (ops_lab / "AGENTS.md").write_text("# Agents\n", encoding="utf-8")
+
+            ops_cloud = ws / "ops-cloud"
+            (ops_cloud / "assets" / "branding").mkdir(parents=True)
+            for fn in ("logo.webp", "overview.webp"):
+                (ops_cloud / "assets" / "branding" / fn).write_bytes(b"RIFFxxxxWEBP")
+            (ops_cloud / "README.md").write_text(
+                '<picture><img src="assets/branding/logo.webp" alt="Cloud logo" width="132" /></picture>\n'
+                '<picture><img src="assets/branding/overview.webp" alt="Overview" width="100%" /></picture>\n'
+                "本私有仓库承载团队公共云、边缘门户与遥测组件的协同运维配置及自动化检查流程。\n",
+                encoding="utf-8",
+            )
+            (ops_cloud / "LICENSE").write_text(
+                "Apache License\nVersion 2.0, January 2004\n   Copyright [yyyy] [name of copyright owner]\n",
+                encoding="utf-8",
+            )
+            (ops_cloud / "NOTICE").write_text("Copyright 2026 Example Contributors\n", encoding="utf-8")
+            (ops_cloud / "AGENTS.md").write_text("# Agents\n", encoding="utf-8")
+
+            registry = {
+                "standard_version": "opl_repo_standard.v1",
+                "repositories": [
+                    {
+                        "repo": "example/ops-lab",
+                        "slug": "ops-lab",
+                        "local_dir": "ops-lab",
+                        "visibility": "private",
+                        "kind": "ops",
+                        "language_track": "zh-single",
+                        "license": "Apache-2.0",
+                    },
+                    {
+                        "repo": "example/ops-cloud",
+                        "slug": "ops-cloud",
+                        "local_dir": "ops-cloud",
+                        "visibility": "private",
+                        "kind": "ops",
+                        "language_track": "zh-single",
+                        "license": "Apache-2.0",
+                    },
+                ],
+            }
+            clean_report = rs.audit_repo_standard(registry, ws)
+            self.assertEqual(clean_report["summary"]["total_violations"], 0)
+            self.assertEqual(clean_report["summary"]["passing_repositories"], 2)
+
+            (ops_lab / "README.md").write_text("# Short EN\n", encoding="utf-8")
+            (ops_lab / "README.en.md").write_text("# English\n", encoding="utf-8")
+            (ops_lab / "README.zh-CN.md").write_text("# 中文\n", encoding="utf-8")
+            (ops_lab / "AGENTS.md").unlink()
+            bad_report = rs.audit_repo_standard(registry, ws)
+            lab_v = bad_report["repositories"][0]["violations"]
+            self.assertIn("unexpected_secondary_readme:README.en.md", lab_v)
+            self.assertIn("unexpected_secondary_readme:README.zh-CN.md", lab_v)
+            self.assertTrue(any(v.startswith("language_mismatch:zh-single(") for v in lab_v))
+            self.assertIn("missing_file:AGENTS.md", lab_v)
+
     def test_audit_code_review_diff_flags_sm_r1_to_sm_r4_hazards(self) -> None:
         bad_diff = "\n".join(
             [
