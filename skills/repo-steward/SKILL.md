@@ -2,9 +2,9 @@
 name: repo-steward
 description: >-
   Run read-only GitHub CI, pull request, and issue patrols across configured
-  repositories. Summarize actionable work, audit diffs for state-machine and
-  concurrent persistence hazards, and carry out explicitly authorized
-  maintenance.
+  repositories and tracked external upstream contributions. Summarize
+  actionable work, audit diffs for state-machine and stability/efficiency
+  hazards, and carry out explicitly authorized maintenance.
 ---
 
 # Repo Steward
@@ -37,12 +37,14 @@ Before merging a pull request or delivering a maintenance fix that touches lifec
 
 Closure eligibility requires evidence. Execution requires maintenance authorization for the target, which can be granted in the current request or by an applicable standing authorization.
 
-## Authorized maintenance
+## Authorized maintenance & external upstream watchlist
 
 Keep the write scope to the approved change. Implement the smallest useful fix in an isolated worktree, verify it through the normal entry point, and follow the target repository's review and merge requirements. Inspect a substantive diff in the current session and seek a decision only for a material scope or authority question. Preserve original contributor attribution when replacing a proposal.
+
+For tracked external upstream contributions (such as `GuqierMcl/MailX` Issues and PRs registered in `upstream_watchlist.json` via `upstream_watchlist_upsert`), automated patrols run strictly in monitor-and-triage mode (`upstream_watchlist_check`): verify check-run completion, rebase/conflict status, maintainer review comments, and monotonic `merged`/`closed` state transitions without autonomously merging, closing, or posting unapproved upstream comments. Prepare evidence-backed review response drafts and isolated-worktree patches for maintainer confirmation when upstream feedback arrives.
 
 Leave target-repository gate scripts, contract locks, and approval systems outside routine patrol and remediation. Verify public replies in the submitter's language, merge or close outcomes, and the target default branch as applicable. Clean up task-owned worktrees and branches. Production deployments, formal releases, payments, and secret edits require separate authorization for the specific action.
 
 ## Report
 
-Report completed and verified actions first, then actionable open items, then items waiting for evidence, an external dependency or a decision. Give each material item a link and one line describing the evidence or next action. Group routine backlog by repository. Include read errors that affected judgment and link any requested saved audit.
+Report completed and verified actions first (including tracked `upstream_watchlist` status and attention items), then actionable open items, then items waiting for evidence, an external dependency or a decision. Give each material item a link and one line describing the evidence or next action. Group routine backlog by repository. Include read errors that affected judgment and link any requested saved audit.
