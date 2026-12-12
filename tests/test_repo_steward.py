@@ -623,6 +623,45 @@ class RepoStewardTests(unittest.TestCase):
             parsed = json.loads(buf.getvalue())
             self.assertGreaterEqual(parsed["summary"]["by_rule"]["SM-R2"], 1)
 
+    def test_audit_code_review_diff_flags_se_r1_to_se_r5_hazards(self) -> None:
+        se_bad_diff = "\n".join(
+            [
+                "diff --git a/src/runtime_daemon.mjs b/src/runtime_daemon.mjs",
+                "--- a/src/runtime_daemon.mjs",
+                "+++ b/src/runtime_daemon.mjs",
+                "@@ -1,4 +1,14 @@",
+                "+const seenEventIds = new Set();",
+                "+function probeHost() {",
+                "+  return spawnSync('git', ['status']);",
+                "+}",
+                "+setInterval(async () => {",
+                "+  await fetch(endpointUrl);",
+                "+}, 3000);",
+                "+function retryDelay(attempt) {",
+                "+  return 500 * (2 ** attempt);",
+                "+}",
+                "diff --git a/src/db_worker.py b/src/db_worker.py",
+                "--- a/src/db_worker.py",
+                "+++ b/src/db_worker.py",
+                "@@ -1,3 +1,10 @@",
+                "+def sync_db(db_path):",
+                "+    conn = sqlite3.connect(db_path)",
+                "+    conn.execute('PRAGMA journal_mode = WAL')",
+                "+    conn.execute('PRAGMA synchronous = FULL')",
+                "+    conn.execute('BEGIN IMMEDIATE')",
+                "+    subprocess.run(['ps', '-axo', 'pid'])",
+                "+    conn.execute('COMMIT')",
+            ]
+        )
+        report = rs.audit_code_review_diff(se_bad_diff)
+        self.assertFalse(report["ok"])
+        by_rule = report["summary"]["by_rule"]
+        self.assertGreaterEqual(by_rule["SE-R1"], 1)
+        self.assertGreaterEqual(by_rule["SE-R2"], 1)
+        self.assertGreaterEqual(by_rule["SE-R3"], 1)
+        self.assertGreaterEqual(by_rule["SE-R4"], 1)
+        self.assertGreaterEqual(by_rule["SE-R5"], 1)
+
     def test_concurrent_rotate_memory_serializes_under_patrol_state_lock(self) -> None:
         from concurrent.futures import ThreadPoolExecutor
 

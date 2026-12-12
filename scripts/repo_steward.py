@@ -757,6 +757,39 @@ _ADVERSARIAL_TERMINAL_TEST_RE = re.compile(
     r"(?:terminal|late_event|out_of_order|zombie|resurrect|monotonic|tombstone|after_cancel|after_complete)",
     re.IGNORECASE,
 )
+_SE_SUBPROCESS_OR_HTTP_CALL_RE = re.compile(
+    r"(?:\bsubprocess\.(?:run|check_output|check_call)\s*\(|\brequests\.(?:get|post|put|delete|patch|head)\s*\()"
+)
+_SE_SWIFT_WAIT_UNTIL_EXIT_RE = re.compile(r"\.waitUntilExit\s*\(")
+_SE_PIPE_DRAIN_HINT_RE = re.compile(
+    r"(?:readDataToEndOfFile|readabilityHandler|DispatchGroup|PhotoStewardProcessRunner|runBounded|timeout)"
+)
+_SE_NODE_SYNC_EXEC_RE = re.compile(
+    r"\b(?:spawnSync|execSync|execFileSync|appendFileSync)\s*\("
+)
+_SE_CLI_SCRIPT_PATH_RE = re.compile(
+    r"(?:^|/)(?:scripts|tools|bin|migrations|benchmarks)/", re.IGNORECASE
+)
+_SE_SQLITE_OPEN_RE = re.compile(
+    r"(?:\bsqlite3\.connect\s*\(|\bnew\s+DatabaseSync\s*\(|\bConnection::open\s*\()"
+)
+_SE_SQLITE_WAL_FULL_SYNC_RE = re.compile(
+    r"PRAGMA\s+synchronous\s*=\s*FULL", re.IGNORECASE
+)
+_SE_BEGIN_IMMEDIATE_RE = re.compile(r"BEGIN\s+IMMEDIATE", re.IGNORECASE)
+_SE_SLOW_EXTERNAL_IO_RE = re.compile(
+    r"(?:\bsubprocess\.|\bexecFile(?:Sync)?\s*\(|\bspawn(?:Sync)?\s*\(|\bfetch\s*\(|\brequests\.)"
+)
+_SE_POLL_INTERVAL_RE = re.compile(r"\bsetInterval\s*\(")
+_SE_BACKOFF_POW_RE = re.compile(r"(?:\*\*\s*attempt|Math\.pow\s*\(\s*2\s*,|1\s*<<\s*attempt)")
+_SE_JITTER_HINT_RE = re.compile(r"(?:jitter|random|uniform|rand\.)", re.IGNORECASE)
+_SE_UNBOUNDED_DEDUP_DECL_RE = re.compile(
+    r"\b(?:seen[A-Za-z0-9_]*|dedup[A-Za-z0-9_]*|processed_ids|processedIds)\s*(?::[^=]+)?=\s*(?:new\s+Set\s*\(\)|set\s*\(\)|Set<[^>]+>\(\))"
+)
+_SE_BOUND_HINT_RE = re.compile(
+    r"(?:MAX_|max_size|maxEntries|capacity|Bounded|prune|evict|\.delete\s*\(|\.pop\s*\(|\.clear\s*\()",
+    re.IGNORECASE,
+)
 
 
 def _is_test_file_path(rel_path: str) -> bool:
@@ -836,7 +869,7 @@ def _parse_unified_diff(diff_text: str) -> list[dict[str, Any]]:
 
 
 def audit_code_review_diff(diff_text: str) -> dict[str, Any]:
-    """Audit a unified diff against explicit state-machine and concurrent persistence rules (SM-R1..SM-R4)."""
+    """Audit a unified diff against SM-R1..SM-R4 and SE-R1..SE-R5 engineering invariants."""
     parsed_files = _parse_unified_diff(diff_text)
     findings: list[dict[str, Any]] = []
     files_changed: list[str] = []
@@ -1017,6 +1050,121 @@ def audit_code_review_diff(diff_text: str) -> dict[str, Any]:
                             )
                             break
 
+            # SE-R1: Subprocess / HTTP call without explicit timeout or Swift waitUntilExit without pipe drain/timeout
+            for idx, (ln, txt) in enumerate(active_lines):
+                if _SE_SUBPROCESS_OR_HTTP_CALL_RE.search(txt):
+                    call_window = "\n".join(active_lines[k][1] for k in range(idx, min(idx + 6, len(active_lines))))
+                    if "timeout" not in call_window:
+                        add_finding(
+                            "SE-R1",
+                            "warning",
+                            path,
+                            ln,
+                            txt,
+                            "Subprocess or HTTP request lacks an explicit timeout deadline (SE-R1).",
+                        )
+                if suffix == ".swift" and _SE_SWIFT_WAIT_UNTIL_EXIT_RE.search(txt):
+                    if not _SE_PIPE_DRAIN_HINT_RE.search(hunk_joined):
+                        add_finding(
+                            "SE-R1",
+                            "warning",
+                            path,
+                            ln,
+                            txt,
+                            "Swift Process.waitUntilExit() called without concurrent pipe draining or timeout guard (SE-R1).",
+                        )
+
+            # SE-R2: Event-loop or @MainActor synchronous blocking calls
+            if suffix in {".js", ".mjs", ".cjs", ".ts", ".tsx"} and not _SE_CLI_SCRIPT_PATH_RE.search(path):
+                for ln, txt in active_lines:
+                    if _SE_NODE_SYNC_EXEC_RE.search(txt) and "flushPendingLogsSync" not in hunk_joined:
+                        add_finding(
+                            "SE-R2",
+                            "warning",
+                            path,
+                            ln,
+                            txt,
+                            "Synchronous child_process or appendFileSync blocks the Node.js event loop on runtime hot paths (SE-R2).",
+                        )
+            if suffix == ".swift" and "@MainActor" in hunk_joined:
+                for ln, txt in active_lines:
+                    if _SE_SWIFT_WAIT_UNTIL_EXIT_RE.search(txt):
+                        add_finding(
+                            "SE-R2",
+                            "error",
+                            path,
+                            ln,
+                            txt,
+                            "Synchronous Process.waitUntilExit() inside @MainActor freezes the macOS UI runloop (SE-R2).",
+                        )
+
+            # SE-R3: SQLite WAL + synchronous=FULL, missing busy_timeout, or slow external I/O inside BEGIN IMMEDIATE
+            for idx, (ln, txt) in enumerate(active_lines):
+                if _SE_SQLITE_WAL_FULL_SYNC_RE.search(txt) and "WAL" in hunk_joined.upper():
+                    add_finding(
+                        "SE-R3",
+                        "warning",
+                        path,
+                        ln,
+                        txt,
+                        "SQLite WAL mode paired with synchronous=FULL causes excessive fsync churn; prefer synchronous=NORMAL (SE-R3).",
+                    )
+                if _SE_SQLITE_OPEN_RE.search(txt):
+                    if "busy_timeout" not in hunk_joined and "timeout" not in hunk_joined:
+                        add_finding(
+                            "SE-R3",
+                            "warning",
+                            path,
+                            ln,
+                            txt,
+                            "SQLite connection opened without busy_timeout / connect timeout configuration (SE-R3).",
+                        )
+                if _SE_BEGIN_IMMEDIATE_RE.search(txt):
+                    lock_window = "\n".join(active_lines[k][1] for k in range(idx + 1, min(idx + 10, len(active_lines))))
+                    if _SE_SLOW_EXTERNAL_IO_RE.search(lock_window) and "COMMIT" not in lock_window.split("subprocess")[0]:
+                        add_finding(
+                            "SE-R3",
+                            "error",
+                            path,
+                            ln,
+                            txt,
+                            "Slow subprocess or network I/O executed while holding a SQLite BEGIN IMMEDIATE write lock (SE-R3).",
+                        )
+
+            # SE-R4: Unprotected setInterval async polling or exponential backoff without jitter
+            for idx, (ln, txt) in enumerate(active_lines):
+                if _SE_POLL_INTERVAL_RE.search(txt) and ("async" in txt or "fetch(" in hunk_joined):
+                    if "try" not in hunk_joined and ".catch" not in hunk_joined and "finally" not in hunk_joined:
+                        add_finding(
+                            "SE-R4",
+                            "warning",
+                            path,
+                            ln,
+                            txt,
+                            "Periodic async setInterval poll lacks try/catch/finally error boundary (SE-R4).",
+                        )
+                if _SE_BACKOFF_POW_RE.search(txt) and not _SE_JITTER_HINT_RE.search(hunk_joined):
+                    add_finding(
+                        "SE-R4",
+                        "warning",
+                        path,
+                        ln,
+                        txt,
+                        "Exponential retry/reconnect backoff lacks random jitter to prevent thundering herds (SE-R4).",
+                    )
+
+            # SE-R5: Unbounded in-memory deduplication Set without capacity cap or eviction
+            for ln, txt in active_lines:
+                if _SE_UNBOUNDED_DEDUP_DECL_RE.search(txt) and not _SE_BOUND_HINT_RE.search(hunk_joined):
+                    add_finding(
+                        "SE-R5",
+                        "warning",
+                        path,
+                        ln,
+                        txt,
+                        "In-memory deduplication set declared without a capacity bound or eviction policy (SE-R5).",
+                    )
+
         if len(bool_flags_seen) >= 3 and not has_explicit_state_decl:
             file_is_stateful = True
             first_flag = next(iter(bool_flags_seen.values()))
@@ -1050,7 +1198,17 @@ def audit_code_review_diff(diff_text: str) -> dict[str, Any]:
             "Stateful lifecycle or concurrent persistence code changed without accompanying adversarial regression tests (concurrent contention/CAS, interrupted resume/lease, and post-terminal late events).",
         )
 
-    by_rule: dict[str, int] = {"SM-R1": 0, "SM-R2": 0, "SM-R3": 0, "SM-R4": 0}
+    by_rule: dict[str, int] = {
+        "SM-R1": 0,
+        "SM-R2": 0,
+        "SM-R3": 0,
+        "SM-R4": 0,
+        "SE-R1": 0,
+        "SE-R2": 0,
+        "SE-R3": 0,
+        "SE-R4": 0,
+        "SE-R5": 0,
+    }
     for item in findings:
         rid = str(item["rule_id"])
         by_rule[rid] = by_rule.get(rid, 0) + 1

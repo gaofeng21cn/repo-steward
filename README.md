@@ -67,7 +67,7 @@ For authorized maintenance, a scheduled patrol can request a workflow run throug
 
 The scheduled example runs a read-only patrol. Authorized automatic closure requires a verified fix on the default branch or a confirmed duplicate. Actionable bugs, feature requests and unresolved follow-ups stay open and appear in the summary.
 
-Use an isolated worktree for approved source changes, and run `audit-diff` (also emitted as `review-checks.json` during `fetch-context`) to screen pull requests and maintenance patches against explicit state-machine and concurrent persistence checks (`SM-R1`–`SM-R4`). Expired audit directories can be moved to Trash with `cleanup`.
+Use an isolated worktree for approved source changes, and run `audit-diff` (also emitted as `review-checks.json` during `fetch-context`) to screen pull requests and maintenance patches against explicit state-machine, concurrent persistence, and production stability/efficiency checks (`SM-R1`–`SM-R4`, `SE-R1`–`SE-R5`). Expired audit directories can be moved to Trash with `cleanup`.
 
 ## License
 

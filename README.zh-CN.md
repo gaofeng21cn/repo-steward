@@ -69,7 +69,7 @@ CLI 原子写入持久化状态，遇到 GitHub API 的 HTTP 502、503、504 或
 
 定时示例执行只读巡检。授权后的自动关单仅适用于已核实默认分支合入修复或已确认重复的 Issue。真实缺陷、功能需求和仍待跟进的事项保持开放，并在摘要中标明进展或下一步。
 
-经授权的源码修改在隔离 worktree 中完成，并可通过 `audit-diff`（`fetch-context` 时亦会自动生成 `review-checks.json`）按显式状态机与并发持久化四项检查（`SM-R1`–`SM-R4`）扫描 PR 与补丁差异。过期本地审计目录可用 `cleanup` 移入废纸篓。
+经授权的源码修改在隔离 worktree 中完成，并可通过 `audit-diff`（`fetch-context` 时亦会自动生成 `review-checks.json`）按显式状态机、并发持久化与生产稳定性效率九项检查（`SM-R1`–`SM-R4`、`SE-R1`–`SE-R5`）扫描 PR 与补丁差异。过期本地审计目录可用 `cleanup` 移入废纸篓。
 
 ## 开源协议
 
