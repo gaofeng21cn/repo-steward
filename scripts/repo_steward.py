@@ -5,8 +5,10 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
+import fcntl
 import hashlib
 import json
 import os
@@ -1225,6 +1227,19 @@ def split_markdown_sections(text: str) -> tuple[str, list[str]]:
     return preamble, sections
 
 
+@contextmanager
+def patrol_state_lock(state_dir: Path):
+    """Serialize concurrent patrol memory/lesson/receipt mutations via flock."""
+    state_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = state_dir / ".patrol-state.lock"
+    with lock_path.open("a+b") as lock_handle:
+        fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
+        try:
+            yield lock_path
+        finally:
+            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
+
+
 def rotate_memory_file(
     memory_path: Path,
     history_dir: Path,
@@ -1235,58 +1250,62 @@ def rotate_memory_file(
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """Archive older top-level markdown sections when memory.md exceeds max_bytes."""
-    if not memory_path.is_file():
+    if not memory_path.parent.exists() and dry_run:
         return {"rotated": False, "reason": "missing", "memory_path": str(memory_path), "bytes_before": 0}
 
-    raw = memory_path.read_text(encoding="utf-8")
-    bytes_before = len(raw.encode("utf-8"))
-    if bytes_before <= max_bytes:
-        return {"rotated": False, "reason": "under_budget", "memory_path": str(memory_path), "bytes_before": bytes_before}
+    with patrol_state_lock(memory_path.parent):
+        if not memory_path.is_file():
+            return {"rotated": False, "reason": "missing", "memory_path": str(memory_path), "bytes_before": 0}
 
-    _preamble, sections = split_markdown_sections(raw)
-    keep = max(1, keep_sections)
-    if len(sections) <= keep:
+        raw = memory_path.read_text(encoding="utf-8")
+        bytes_before = len(raw.encode("utf-8"))
+        if bytes_before <= max_bytes:
+            return {"rotated": False, "reason": "under_budget", "memory_path": str(memory_path), "bytes_before": bytes_before}
+
+        _preamble, sections = split_markdown_sections(raw)
+        keep = max(1, keep_sections)
+        if len(sections) <= keep:
+            return {
+                "rotated": False,
+                "reason": "too_few_sections",
+                "memory_path": str(memory_path),
+                "bytes_before": bytes_before,
+                "sections_total": len(sections),
+            }
+
+        older = sections[:-keep]
+        newer = sections[-keep:]
+        ref_day = (today or date.today()).isoformat()
+        archive_path = history_dir / f"memory-archive-through-{ref_day}.md"
+        if archive_path.exists():
+            idx = 1
+            while (history_dir / f"memory-archive-through-{ref_day}-{idx}.md").exists():
+                idx += 1
+            archive_path = history_dir / f"memory-archive-through-{ref_day}-{idx}.md"
+
+        header = (
+            "# repo-steward Compact Memory (Rolling)\n\n"
+            f"Older patrol records through {ref_day} are archived at `{archive_path}`. "
+            f"Keep this file compact (<= {max_bytes} bytes, rolling recent {keep} sections).\n\n"
+        )
+        new_memory = header + "".join(newer)
+        archive_body = "".join(older)
+
+        if not dry_run:
+            history_dir.mkdir(parents=True, exist_ok=True)
+            _write_text_atomic(archive_path, archive_body)
+            _write_text_atomic(memory_path, new_memory)
+
         return {
-            "rotated": False,
-            "reason": "too_few_sections",
+            "rotated": True,
+            "dry_run": dry_run,
             "memory_path": str(memory_path),
+            "archive_path": str(archive_path),
+            "archived_sections": len(older),
+            "kept_sections": len(newer),
             "bytes_before": bytes_before,
-            "sections_total": len(sections),
+            "bytes_after": len(new_memory.encode("utf-8")),
         }
-
-    older = sections[:-keep]
-    newer = sections[-keep:]
-    ref_day = (today or date.today()).isoformat()
-    archive_path = history_dir / f"memory-archive-through-{ref_day}.md"
-    if archive_path.exists():
-        idx = 1
-        while (history_dir / f"memory-archive-through-{ref_day}-{idx}.md").exists():
-            idx += 1
-        archive_path = history_dir / f"memory-archive-through-{ref_day}-{idx}.md"
-
-    header = (
-        "# repo-steward Compact Memory (Rolling)\n\n"
-        f"Older patrol records through {ref_day} are archived at `{archive_path}`. "
-        f"Keep this file compact (<= {max_bytes} bytes, rolling recent {keep} sections).\n\n"
-    )
-    new_memory = header + "".join(newer)
-    archive_body = "".join(older)
-
-    if not dry_run:
-        history_dir.mkdir(parents=True, exist_ok=True)
-        _write_text_atomic(archive_path, archive_body)
-        _write_text_atomic(memory_path, new_memory)
-
-    return {
-        "rotated": True,
-        "dry_run": dry_run,
-        "memory_path": str(memory_path),
-        "archive_path": str(archive_path),
-        "archived_sections": len(older),
-        "kept_sections": len(newer),
-        "bytes_before": bytes_before,
-        "bytes_after": len(new_memory.encode("utf-8")),
-    }
 
 
 def _write_text_atomic(path: Path, payload: str) -> None:

@@ -623,6 +623,38 @@ class RepoStewardTests(unittest.TestCase):
             parsed = json.loads(buf.getvalue())
             self.assertGreaterEqual(parsed["summary"]["by_rule"]["SM-R2"], 1)
 
+    def test_concurrent_rotate_memory_serializes_under_patrol_state_lock(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mem = root / "memory.md"
+            hist = root / "history"
+            sections = [f"# Run {i}\n\n" + ("y" * 180) + "\n\n" for i in range(1, 9)]
+            mem.write_text("# repo-steward Compact Memory (Rolling)\n\n" + "".join(sections), encoding="utf-8")
+
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                futures = [
+                    pool.submit(
+                        rs.rotate_memory_file,
+                        mem,
+                        hist,
+                        max_bytes=600,
+                        keep_sections=2,
+                        today=date(2026, 12, 11),
+                    )
+                    for _ in range(4)
+                ]
+                outcomes = [f.result() for f in futures]
+
+            rotated_runs = [o for o in outcomes if o["rotated"]]
+            self.assertEqual(len(rotated_runs), 1)
+            self.assertTrue((root / ".patrol-state.lock").is_file())
+            final_mem = mem.read_text(encoding="utf-8")
+            self.assertIn("# Run 7", final_mem)
+            self.assertIn("# Run 8", final_mem)
+            self.assertNotIn("# Run 1", final_mem)
+
 
 if __name__ == "__main__":
     unittest.main()
