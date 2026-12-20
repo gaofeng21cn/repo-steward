@@ -868,8 +868,60 @@ def _parse_unified_diff(diff_text: str) -> list[dict[str, Any]]:
     return [f for f in files if not f.get("deleted") and f.get("path") != "/dev/null"]
 
 
+def _resolve_native_code_audit_bin() -> str | None:
+    if os.environ.get("REPO_STEWARD_DISABLE_NATIVE", "").strip().lower() in {"1", "true", "yes"}:
+        return None
+    repo_root = Path(__file__).resolve().parents[1]
+    candidates: list[Path] = []
+    env_bin = os.environ.get("OPL_CODE_AUDIT_BIN", "").strip()
+    if env_bin:
+        candidates.append(Path(env_bin).expanduser())
+    candidates.append(repo_root / "native" / "opl-code-audit" / "target" / "release" / "opl-code-audit")
+    candidates.append(Path.home() / ".local" / "bin" / "opl-code-audit")
+    which_bin = shutil.which("opl-code-audit")
+    if which_bin:
+        candidates.append(Path(which_bin))
+    for cand in candidates:
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return str(cand)
+    return None
+
+
+def _native_audit_code_review_diff(diff_text: str) -> dict[str, Any] | None:
+    bin_path = _resolve_native_code_audit_bin()
+    if not bin_path:
+        return None
+    try:
+        proc = subprocess.run(
+            [bin_path, "audit-diff", "--diff-file", "-"],
+            input=diff_text,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return None
+    try:
+        parsed = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        return None
+    if isinstance(parsed, dict) and parsed.get("schema") == REVIEW_CHECKS_SCHEMA:
+        return parsed
+    return None
+
+
 def audit_code_review_diff(diff_text: str) -> dict[str, Any]:
     """Audit a unified diff against SM-R1..SM-R4 and SE-R1..SE-R5 engineering invariants."""
+    native_report = _native_audit_code_review_diff(diff_text)
+    if native_report is not None:
+        return native_report
+    return _python_audit_code_review_diff(diff_text)
+
+
+def _python_audit_code_review_diff(diff_text: str) -> dict[str, Any]:
     parsed_files = _parse_unified_diff(diff_text)
     findings: list[dict[str, Any]] = []
     files_changed: list[str] = []
@@ -1968,23 +2020,57 @@ def audit_repo_standard(
             return Path(override).expanduser()
         return workspace_root / str(entry.get("local_dir") or slug)
 
-    results_by_slug: dict[str, dict[str, Any]] = {}
-    max_workers = max(1, min(workers, len(entries) or 1))
-    with ThreadPoolExecutor(max_workers=max_workers) as pool:
-        fmap = {
-            pool.submit(
-                _audit_single_repo_standard,
-                entry,
-                resolve_dir(entry),
-                private_slugs,
-                check_github=check_github,
-            ): str(entry.get("slug") or idx)
-            for idx, entry in enumerate(entries)
+    ordered: list[dict[str, Any]] | None = None
+    native_bin = _resolve_native_code_audit_bin() if (entries and not check_github) else None
+    if native_bin:
+        payload = {
+            "tasks": [
+                {
+                    "repo": str(e.get("repo") or e.get("slug") or ""),
+                    "slug": str(e.get("slug") or ""),
+                    "visibility": str(e.get("visibility") or "public"),
+                    "kind": str(e.get("kind") or "project"),
+                    "language_track": str(e.get("language_track") or "en-primary"),
+                    "license": str(e.get("license") or "Apache-2.0"),
+                    "target_dir": str(resolve_dir(e)),
+                }
+                for e in entries
+            ],
+            "private_slugs": sorted(private_slugs),
         }
-        for fut in as_completed(fmap):
-            results_by_slug[fmap[fut]] = fut.result()
+        try:
+            proc = subprocess.run(
+                [native_bin, "scan-standard"],
+                input=json.dumps(payload, ensure_ascii=False),
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                parsed_list = json.loads(proc.stdout)
+                if isinstance(parsed_list, list) and len(parsed_list) == len(entries):
+                    ordered = parsed_list
+        except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+            ordered = None
 
-    ordered = [results_by_slug[str(e.get("slug") or i)] for i, e in enumerate(entries)]
+    if ordered is None:
+        results_by_slug: dict[str, dict[str, Any]] = {}
+        max_workers = max(1, min(workers, len(entries) or 1))
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            fmap = {
+                pool.submit(
+                    _audit_single_repo_standard,
+                    entry,
+                    resolve_dir(entry),
+                    private_slugs,
+                    check_github=check_github,
+                ): str(entry.get("slug") or idx)
+                for idx, entry in enumerate(entries)
+            }
+            for fut in as_completed(fmap):
+                results_by_slug[fmap[fut]] = fut.result()
+        ordered = [results_by_slug[str(e.get("slug") or i)] for i, e in enumerate(entries)]
     passing = sum(1 for r in ordered if r["ok"])
     total_violations = sum(len(r["violations"]) for r in ordered)
     by_track: dict[str, int] = {}

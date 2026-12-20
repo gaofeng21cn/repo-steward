@@ -8,3 +8,4 @@ audits/
 tmp/
 .codegraph/
 .worktrees/
+/native/*/target/

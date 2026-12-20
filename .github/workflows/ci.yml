@@ -14,10 +14,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Build and test native Rust audit engine (opl-code-audit)
+        run: |
+          cargo test --manifest-path native/opl-code-audit/Cargo.toml
+          cargo build --release --manifest-path native/opl-code-audit/Cargo.toml
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Compile & run unit tests
+      - name: Compile & run unit tests (native + Python fallback)
         run: |
           python3 -m py_compile scripts/repo_steward.py
           python3 -m unittest discover -s tests -v
+          REPO_STEWARD_DISABLE_NATIVE=1 python3 -m unittest discover -s tests -v

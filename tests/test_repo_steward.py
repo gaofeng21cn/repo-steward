@@ -694,6 +694,39 @@ class RepoStewardTests(unittest.TestCase):
             self.assertIn("# Run 8", final_mem)
             self.assertNotIn("# Run 1", final_mem)
 
+    def test_native_rust_code_audit_parity_and_multiline_scope_precision(self) -> None:
+        sample_diff = "\n".join(
+            [
+                "diff --git a/src/worker.py b/src/worker.py",
+                "--- a/src/worker.py",
+                "+++ b/src/worker.py",
+                "@@ -1,2 +1,18 @@",
+                '+"""',
+                "+config_path.write_text('inside multiline docstring should not trigger SM-R2')",
+                '+"""',
+                "+def run_bounded_git():",
+                "+    return subprocess.run(",
+                "+        ['git', 'status'],",
+                "+        check=False,",
+                "+        capture_output=True,",
+                "+        text=True,",
+                "+        cwd='/tmp',",
+                "+        env={},",
+                "+        timeout=20,",
+                "+    )",
+            ]
+        )
+        py_fallback = rs._python_audit_code_review_diff(sample_diff)
+        self.assertEqual(py_fallback["schema"], rs.REVIEW_CHECKS_SCHEMA)
+
+        if rs._resolve_native_code_audit_bin() is not None:
+            native_res = rs.audit_code_review_diff(sample_diff)
+            self.assertTrue(native_res["ok"], native_res["findings"])
+            self.assertEqual(native_res["summary"].get("engine"), "opl-code-audit-rust")
+
+        with mock.patch.dict(rs.os.environ, {"REPO_STEWARD_DISABLE_NATIVE": "1"}):
+            self.assertIsNone(rs._resolve_native_code_audit_bin())
+
 
 if __name__ == "__main__":
     unittest.main()

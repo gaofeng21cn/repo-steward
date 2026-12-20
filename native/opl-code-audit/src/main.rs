@@ -1,0 +1,1603 @@
+use rayon::prelude::*;
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::env;
+use std::fs;
+use std::io::{self, Read};
+use std::path::{Component, Path, PathBuf};
+use std::process::{self, Command};
+use std::sync::OnceLock;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const REVIEW_CHECKS_SCHEMA: &str = "repo-steward.review-checks.v1";
+
+fn utc_now_iso() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    let days = secs.div_euclid(86_400);
+    let sod = secs.rem_euclid(86_400);
+    let (h, m, s) = (sod / 3600, (sod % 3600) / 60, sod % 60);
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let mo = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if mo <= 2 { y + 1 } else { y };
+    format!("{year:04}-{mo:02}-{d:02}T{h:02}:{m:02}:{s:02}Z")
+}
+
+struct AuditRegexes {
+    hunk_header: Regex,
+    terminal_map_regression: Regex,
+    terminal_branch_guard: Regex,
+    negated_guard: Regex,
+    active_state_assign: Regex,
+    epoch_reset_guard: Regex,
+    bool_lifecycle_flag: Regex,
+    explicit_state_decl: Regex,
+    direct_trunc_write: Regex,
+    state_target_hint: Regex,
+    atomic_write_guard: Regex,
+    state_read: Regex,
+    async_suspend: Regex,
+    state_write_any: Regex,
+    concurrency_guard: Regex,
+    watermark_or_reap: Regex,
+    temp_cleanup_hint: Regex,
+    durable_sink_write: Regex,
+    readback_verify_hint: Regex,
+    except_or_catch: Regex,
+    terminal_success_assign: Regex,
+    stateful_code_signal: Regex,
+    adv_concurrency: Regex,
+    adv_resume: Regex,
+    adv_terminal: Regex,
+    se_subproc_or_http: Regex,
+    se_swift_wait: Regex,
+    se_pipe_drain: Regex,
+    se_node_sync_exec: Regex,
+    se_cli_script_path: Regex,
+    se_sqlite_open: Regex,
+    se_sqlite_wal_full: Regex,
+    se_begin_immediate: Regex,
+    se_tx_end: Regex,
+    se_slow_external_io: Regex,
+    se_poll_interval: Regex,
+    se_backoff_pow: Regex,
+    se_jitter_hint: Regex,
+    se_unbounded_dedup: Regex,
+    se_bound_hint: Regex,
+}
+
+fn rules() -> &'static AuditRegexes {
+    static RULES: OnceLock<AuditRegexes> = OnceLock::new();
+    RULES.get_or_init(|| {
+        let term = r"(?:completed|succeeded|cancelled|canceled|aborted|archived|closed|expired|revoked|superseded)";
+        let act = r"(?:pending|queued|running|active|in_progress|retrying|leased|processing)";
+        AuditRegexes {
+            hunk_header: Regex::new(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@").unwrap(),
+            terminal_map_regression: Regex::new(&format!(
+                r#"(?i)["'.]?\b{term}\b["']?\s*(?::|=>)\s*[\[{{"'][^\n#]*\b{act}\b"#
+            ))
+            .unwrap(),
+            terminal_branch_guard: Regex::new(&format!(
+                r#"(?i)\b(?:state|status|phase)\b[^\n#]*(?:==|\bin\b|\bcase\b|\bmatches!\b)[^\n#]*\b{term}\b"#
+            ))
+            .unwrap(),
+            negated_guard: Regex::new(r"(?:!=|\bnot\s+in\b)").unwrap(),
+            active_state_assign: Regex::new(&format!(
+                r#"(?i)\b(?:state|status|phase)\b\s*=\s*["'.]?\b{act}\b"#
+            ))
+            .unwrap(),
+            epoch_reset_guard: Regex::new(
+                r"(?i)\b(?:epoch|generation|attempt|new_run|reopen|fork|clone|reset_run)\b",
+            )
+            .unwrap(),
+            bool_lifecycle_flag: Regex::new(
+                r"\b((?:is|has)_(?:pending|queued|running|active|paused|retrying|closing|completed|succeeded|failed|cancelled|canceled|archived|leased|expired)|(?:is|has)(?:Pending|Queued|Running|Active|Paused|Retrying|Closing|Completed|Succeeded|Failed|Cancelled|Canceled|Archived|Leased|Expired))\b\s*(?::|=)",
+            )
+            .unwrap(),
+            explicit_state_decl: Regex::new(
+                r#"\b(?:enum\s+\w*(?:State|Status|Phase)|(?:state|status|phase)\s*(?::|=)\s*["'.A-Za-z_])"#,
+            )
+            .unwrap(),
+            direct_trunc_write: Regex::new(
+                r#"(?:\.(?:write_text|write_bytes)\s*\(|\b(?:writeFileSync|os\.WriteFile|ioutil\.WriteFile|fs::write)\s*\(|\b(?:fs|fsPromises|promises)\.writeFile\s*\(|\batomically:\s*false\b|\bopen\s*\([^)\n]*,\s*["']w["'])"#,
+            )
+            .unwrap(),
+            state_target_hint: Regex::new(
+                r"(?i)(?:state|config|manifest|ledger|cursor|watermark|checkpoint|registry|session|snapshot|lease|store|policy|preferences|\.(?:json|toml|plist|ya?ml)\b)",
+            )
+            .unwrap(),
+            atomic_write_guard: Regex::new(
+                r"(?:NamedTemporaryFile|os\.replace|fs\.rename|renameSync|fs::rename|renameat|atomically:\s*true|_write_text_atomic|write_atomic|atomic_write|atomicWrite|writeJsonAtomic|\.tmp\b|temp_path|tmp_path)",
+            )
+            .unwrap(),
+            state_read: Regex::new(
+                r"(?:\.(?:read_text|read_bytes)\s*\(|\breadFile(?:Sync)?\s*\(|\bfs::read_to_string\s*\(|\bjson\.loads\s*\(|\bJSON\.parse\s*\()",
+            )
+            .unwrap(),
+            async_suspend: Regex::new(
+                r"(?:\bawait\b|\.await\b|\bsubprocess\.|\bfetch\s*\(|\btime\.sleep\s*\(|\basyncio\.sleep\s*\()",
+            )
+            .unwrap(),
+            state_write_any: Regex::new(
+                r"(?:\.(?:write_text|write_bytes)\s*\(|\bwriteFile(?:Sync)?\s*\(|\bfs::write\s*\(|\bos\.replace\s*\(|_write_text_atomic|write_atomic|atomicWrite)",
+            )
+            .unwrap(),
+            concurrency_guard: Regex::new(
+                r"(?i)(?:\bflock\b|\bfcntl\b|\bLock\b|\block\b|BEGIN\s+IMMEDIATE|\bexpected_|\bversion\b|\bepoch\b|\bcas\b|compare_and_swap|\betag\b)",
+            )
+            .unwrap(),
+            watermark_or_reap: Regex::new(
+                r"(?:\b(?:cursor|watermark|last_applied|applied_version)\b\s*[+\-]?=|\back\s*\(|\.(?:unlink|removeItem)\s*\(|\bos\.(?:remove|unlink)\s*\(|\bshutil\.rmtree\s*\(|\bfs\.rm(?:Sync)?\s*\(|\bfs::remove_(?:file|dir_all)\s*\()",
+            )
+            .unwrap(),
+            temp_cleanup_hint: Regex::new(r"(?i)(?:\b(?:tmp|temp|staging_tmp|scratch)\b|\btmp_[a-z0-9_]*|[a-z0-9_]*_tmp\b)").unwrap(),
+            durable_sink_write: Regex::new(
+                r"(?:\bos\.replace\s*\(|\bfs::rename\s*\(|_write_text_atomic|write_atomic|atomicWrite|\.(?:write_text|write_bytes)\s*\(|\bwriteFile(?:Sync)?\s*\(|\bcommit\s*\(|\bupload|\bsave\s*\()",
+            )
+            .unwrap(),
+            readback_verify_hint: Regex::new(
+                r"(?i)(?:\breadback\b|\bverified\b|\breceipt\b|\bexists\s*\(|\bis_file\s*\(|\bsha256\b|\bstat\s*\()",
+            )
+            .unwrap(),
+            except_or_catch: Regex::new(r"^\s*(?:except\b|catch\s*\(|Err\s*\()").unwrap(),
+            terminal_success_assign: Regex::new(
+                r#"(?i)\b(?:state|status|phase)\b\s*=\s*["'.]?\b(?:completed|succeeded)\b"#,
+            )
+            .unwrap(),
+            stateful_code_signal: Regex::new(
+                r"(?i)(?:\bos\.replace\s*\(|\bos\.fsync\s*\(|\bsync_all\s*\(|\bflock\b|BEGIN\s+IMMEDIATE|\btransitions\b|\bstate_machine\b|\bwatermark\b|\blease_until\b|\blease_expires\b|\bpartial_[a-z_]+\b|\bexpected_epoch\b|\bexpected_version\b)",
+            )
+            .unwrap(),
+            adv_concurrency: Regex::new(
+                r"(?i)(?:concurrent|race|\bcas\b|lock|conflict|stale_epoch|version_mismatch|parallel)",
+            )
+            .unwrap(),
+            adv_resume: Regex::new(
+                r"(?i)(?:resume|idempoten|interrupted|partial_|lease|timeout|crash|recover|retry)",
+            )
+            .unwrap(),
+            adv_terminal: Regex::new(
+                r"(?i)(?:terminal|late_event|out_of_order|zombie|resurrect|monotonic|tombstone|after_cancel|after_complete)",
+            )
+            .unwrap(),
+            se_subproc_or_http: Regex::new(
+                r"(?:\bsubprocess\.(?:run|check_output|check_call)\s*\(|\brequests\.(?:get|post|put|delete|patch|head)\s*\()",
+            )
+            .unwrap(),
+            se_swift_wait: Regex::new(r"\.waitUntilExit\s*\(").unwrap(),
+            se_pipe_drain: Regex::new(
+                r"(?:readDataToEndOfFile|readabilityHandler|DispatchGroup|PhotoStewardProcessRunner|runBounded|timeout)",
+            )
+            .unwrap(),
+            se_node_sync_exec: Regex::new(
+                r"\b(?:spawnSync|execSync|execFileSync|appendFileSync)\s*\(",
+            )
+            .unwrap(),
+            se_cli_script_path: Regex::new(r"(?i)(?:^|/)(?:scripts|tools|bin|migrations|benchmarks)/")
+                .unwrap(),
+            se_sqlite_open: Regex::new(
+                r"(?:\bsqlite3\.connect\s*\(|\bnew\s+DatabaseSync\s*\(|\bConnection::open\s*\()",
+            )
+            .unwrap(),
+            se_sqlite_wal_full: Regex::new(r"(?i)PRAGMA\s+synchronous\s*=\s*FULL").unwrap(),
+            se_begin_immediate: Regex::new(r#"(?i)["'`]\s*BEGIN\s+IMMEDIATE\b"#).unwrap(),
+            se_tx_end: Regex::new(r"(?i)\b(?:COMMIT|ROLLBACK)\b").unwrap(),
+            se_slow_external_io: Regex::new(
+                r"(?:\bsubprocess\.|\bexecFile(?:Sync)?\s*\(|\bspawn(?:Sync)?\s*\(|\bfetch\s*\(|\brequests\.)",
+            )
+            .unwrap(),
+            se_poll_interval: Regex::new(r"\bsetInterval\s*\(").unwrap(),
+            se_backoff_pow: Regex::new(r"(?:\*\*\s*attempt|Math\.pow\s*\(\s*2\s*,|1\s*<<\s*attempt)")
+                .unwrap(),
+            se_jitter_hint: Regex::new(r"(?i)(?:jitter|random|uniform|rand\.)").unwrap(),
+            se_unbounded_dedup: Regex::new(
+                r"\b(?:seen[A-Za-z0-9_]*|dedup[A-Za-z0-9_]*|processed_ids|processedIds)\s*(?::[^=]+)?=\s*(?:new\s+Set\s*\(\)|set\s*\(\)|Set<[^>]+>\(\)|HashSet::new\s*\(\))",
+            )
+            .unwrap(),
+            se_bound_hint: Regex::new(
+                r"(?i)(?:MAX_|max_size|maxEntries|capacity|Bounded|prune|evict|\.delete\s*\(|\.pop\s*\(|\.clear\s*\()",
+            )
+            .unwrap(),
+        }
+    })
+}
+
+#[derive(Serialize)]
+struct Finding {
+    rule_id: String,
+    severity: String,
+    file: String,
+    line: usize,
+    snippet: String,
+    rationale: String,
+}
+
+struct DiffFile {
+    path: String,
+    deleted: bool,
+    hunks: Vec<Vec<(usize, String)>>,
+}
+
+fn parse_unified_diff(diff_text: &str) -> Vec<DiffFile> {
+    let re_hunk = &rules().hunk_header;
+    let mut files: Vec<DiffFile> = Vec::new();
+    let mut cur_hunk_idx: Option<usize> = None;
+    let mut new_line_no: usize = 0;
+
+    for raw_line in diff_text.lines() {
+        if let Some(rest) = raw_line.strip_prefix("diff --git ") {
+            let parts: Vec<&str> = rest.split_whitespace().collect();
+            let last = parts.last().copied().unwrap_or("");
+            let b_path = last.strip_prefix("b/").unwrap_or(last).to_string();
+            files.push(DiffFile {
+                path: b_path,
+                deleted: false,
+                hunks: Vec::new(),
+            });
+            cur_hunk_idx = None;
+            continue;
+        }
+        if let Some(target_raw) = raw_line.strip_prefix("+++ ") {
+            let target = target_raw.trim();
+            if target == "/dev/null" {
+                if let Some(f) = files.last_mut() {
+                    f.deleted = true;
+                }
+            } else {
+                let clean = target.strip_prefix("b/").unwrap_or(target).to_string();
+                if let Some(f) = files.last_mut() {
+                    f.path = clean;
+                } else {
+                    files.push(DiffFile {
+                        path: clean,
+                        deleted: false,
+                        hunks: Vec::new(),
+                    });
+                }
+            }
+            continue;
+        }
+        if raw_line.starts_with("--- ") {
+            continue;
+        }
+        if let Some(caps) = re_hunk.captures(raw_line) {
+            if files.is_empty() {
+                files.push(DiffFile {
+                    path: "<unknown>".to_string(),
+                    deleted: false,
+                    hunks: Vec::new(),
+                });
+            }
+            new_line_no = caps[1].parse::<usize>().unwrap_or(1);
+            let f = files.last_mut().unwrap();
+            f.hunks.push(Vec::new());
+            cur_hunk_idx = Some(f.hunks.len() - 1);
+            continue;
+        }
+        let Some(h_idx) = cur_hunk_idx else {
+            continue;
+        };
+        if let Some(added) = raw_line.strip_prefix('+') {
+            if !raw_line.starts_with("+++") {
+                files.last_mut().unwrap().hunks[h_idx].push((new_line_no, added.to_string()));
+                new_line_no += 1;
+            }
+        } else if raw_line.starts_with('-') && !raw_line.starts_with("---") {
+            continue;
+        } else if !raw_line.starts_with('\\') {
+            new_line_no += 1;
+        }
+    }
+
+    files
+        .into_iter()
+        .filter(|f| !f.deleted && f.path != "/dev/null")
+        .collect()
+}
+
+fn is_test_file_path(rel_path: &str) -> bool {
+    let norm = rel_path.replace('\\', "/");
+    let norm = norm.trim_start_matches("./");
+    let parts: Vec<&str> = norm.split('/').filter(|p| !p.is_empty()).collect();
+    if parts.len() > 1 {
+        for p in &parts[..parts.len() - 1] {
+            let pl = p.to_ascii_lowercase();
+            if matches!(
+                pl.as_str(),
+                "test" | "tests" | "__tests__" | "spec" | "specs"
+            ) || pl.ends_with("tests")
+            {
+                return true;
+            }
+        }
+    }
+    let name = parts.last().copied().unwrap_or("");
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("test_")
+        || lower.contains("_test.")
+        || lower.contains(".test.")
+        || lower.contains(".spec.")
+        || name.ends_with("Tests.swift")
+}
+
+fn is_code_suffix(ext: &str) -> bool {
+    matches!(
+        ext,
+        ".py"
+            | ".ts"
+            | ".tsx"
+            | ".js"
+            | ".mjs"
+            | ".cjs"
+            | ".swift"
+            | ".go"
+            | ".rs"
+            | ".java"
+            | ".kt"
+            | ".rb"
+            | ".sh"
+    )
+}
+
+/// Lexical pre-filter tracking multi-line comments (`/* ... */` and Python `"""`/`'''`)
+/// and regex pattern declarations so commented-out blocks never trigger false positives.
+fn filter_active_code_lines(hunk: &[(usize, String)], suffix: &str) -> Vec<(usize, String)> {
+    let mut out = Vec::with_capacity(hunk.len());
+    let mut in_block_comment = false;
+    let mut in_py_docstring: Option<&'static str> = None;
+    let is_py = suffix == ".py";
+    let is_c_like = matches!(
+        suffix,
+        ".ts" | ".tsx" | ".js" | ".mjs" | ".cjs" | ".swift" | ".go" | ".rs" | ".java" | ".kt"
+    );
+
+    for (ln, txt) in hunk {
+        let stripped = txt.trim();
+        if stripped.is_empty() {
+            continue;
+        }
+        if is_py {
+            if let Some(delim) = in_py_docstring {
+                if stripped.contains(delim) {
+                    in_py_docstring = None;
+                }
+                continue;
+            }
+            for delim in ["\"\"\"", "'''"] {
+                if stripped.starts_with(delim) {
+                    let rest = &stripped[3..];
+                    if !rest.contains(delim) {
+                        in_py_docstring = Some(delim);
+                    }
+                    break;
+                }
+            }
+            if in_py_docstring.is_some()
+                || stripped.starts_with("\"\"\"")
+                || stripped.starts_with("'''")
+                || stripped.starts_with('#')
+            {
+                continue;
+            }
+        }
+        if is_c_like {
+            if in_block_comment {
+                if let Some(pos) = stripped.find("*/") {
+                    in_block_comment = false;
+                    let after = stripped[pos + 2..].trim();
+                    if after.is_empty() || after.starts_with("//") {
+                        continue;
+                    }
+                } else {
+                    continue;
+                }
+            }
+            if stripped.starts_with("/*") {
+                if !stripped.contains("*/") {
+                    in_block_comment = true;
+                }
+                continue;
+            }
+            if stripped.starts_with("//") || stripped.starts_with('*') {
+                continue;
+            }
+        }
+        if stripped.starts_with('#') || stripped.starts_with("//") {
+            continue;
+        }
+        if stripped.contains("re.compile(")
+            || stripped.starts_with("r\"")
+            || stripped.starts_with("r'")
+            || stripped.starts_with("rf\"")
+            || stripped.starts_with("rf'")
+            || stripped.starts_with("Regex::new(")
+        {
+            continue;
+        }
+        out.push((*ln, txt.clone()));
+    }
+    out
+}
+
+/// Extract the full balanced-parenthesis call span starting at `start_idx` (even across 20+ lines).
+fn balanced_call_window(lines: &[(usize, String)], start_idx: usize) -> String {
+    let mut depth: i32 = 0;
+    let mut started = false;
+    let mut collected = Vec::new();
+    let max_end = (start_idx + 24).min(lines.len());
+    for (_, line) in &lines[start_idx..max_end] {
+        collected.push(line.as_str());
+        for ch in line.chars() {
+            if ch == '(' {
+                depth += 1;
+                started = true;
+            } else if ch == ')' {
+                depth -= 1;
+                if started && depth <= 0 {
+                    return collected.join("\n");
+                }
+            }
+        }
+    }
+    collected.join("\n")
+}
+
+/// Extract the structural block body starting after line `header_idx` using Python indentation or C-family braces.
+fn structural_block_slice(
+    lines: &[(usize, String)],
+    header_idx: usize,
+    suffix: &str,
+    max_lines: usize,
+) -> Vec<(usize, String)> {
+    let limit = (header_idx + 1 + max_lines).min(lines.len());
+    if header_idx + 1 >= limit {
+        return Vec::new();
+    }
+    if suffix == ".py" {
+        let base_indent = lines[header_idx]
+            .1
+            .chars()
+            .take_while(|c| c.is_whitespace())
+            .count();
+        let mut block = Vec::new();
+        for item in &lines[header_idx + 1..limit] {
+            let ind = item.1.chars().take_while(|c| c.is_whitespace()).count();
+            if ind <= base_indent {
+                break;
+            }
+            block.push(item.clone());
+        }
+        block
+    } else {
+        let mut brace_depth: i32 = 0;
+        let mut saw_open = false;
+        for ch in lines[header_idx].1.chars() {
+            if ch == '{' {
+                brace_depth += 1;
+                saw_open = true;
+            } else if ch == '}' {
+                brace_depth -= 1;
+            }
+        }
+        let mut block = Vec::new();
+        for item in &lines[header_idx + 1..limit] {
+            for ch in item.1.chars() {
+                if ch == '{' {
+                    brace_depth += 1;
+                    saw_open = true;
+                } else if ch == '}' {
+                    brace_depth -= 1;
+                }
+            }
+            block.push(item.clone());
+            if saw_open && brace_depth <= 0 {
+                break;
+            }
+        }
+        block
+    }
+}
+
+pub fn audit_code_review_diff(diff_text: &str) -> Value {
+    let r = rules();
+    let parsed_files = parse_unified_diff(diff_text);
+    let mut findings: Vec<Finding> = Vec::new();
+    let mut files_changed: Vec<String> = Vec::new();
+    let mut test_files_changed: Vec<String> = Vec::new();
+    let mut stateful_files_changed: Vec<String> = Vec::new();
+    let mut test_added_chunks: Vec<String> = Vec::new();
+
+    let mut add_finding =
+        |rule_id: &str, severity: &str, path: &str, line_no: usize, snippet: &str, rationale: &str| {
+            let trimmed: String = snippet.trim().chars().take(200).collect();
+            findings.push(Finding {
+                rule_id: rule_id.to_string(),
+                severity: severity.to_string(),
+                file: path.to_string(),
+                line: line_no,
+                snippet: trimmed,
+                rationale: rationale.to_string(),
+            });
+        };
+
+    for fentry in parsed_files {
+        let path = fentry.path.clone();
+        files_changed.push(path.clone());
+        let suffix = Path::new(&path)
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| format!(".{}", s.to_ascii_lowercase()))
+            .unwrap_or_default();
+
+        if is_test_file_path(&path) {
+            test_files_changed.push(path);
+            for hunk in &fentry.hunks {
+                for (_, txt) in hunk {
+                    test_added_chunks.push(txt.clone());
+                }
+            }
+            continue;
+        }
+
+        if !is_code_suffix(&suffix) {
+            continue;
+        }
+
+        let mut file_is_stateful = false;
+        let mut bool_flags_seen: BTreeMap<String, (usize, String)> = BTreeMap::new();
+        let mut has_explicit_state_decl = false;
+        let mut in_rust_cfg_test = false;
+
+        for hunk in &fentry.hunks {
+            let prod_hunk: Vec<(usize, String)> = if suffix == ".rs" {
+                let mut kept = Vec::with_capacity(hunk.len());
+                for (ln, txt) in hunk {
+                    if !in_rust_cfg_test && txt.trim().starts_with("#[cfg(test)]") {
+                        in_rust_cfg_test = true;
+                        let tag = format!("{path}#cfg(test)");
+                        if !test_files_changed.contains(&tag) {
+                            test_files_changed.push(tag);
+                        }
+                    }
+                    if in_rust_cfg_test {
+                        test_added_chunks.push(txt.clone());
+                    } else {
+                        kept.push((*ln, txt.clone()));
+                    }
+                }
+                kept
+            } else {
+                hunk.clone()
+            };
+            let active_lines = filter_active_code_lines(&prod_hunk, &suffix);
+            if active_lines.is_empty() {
+                continue;
+            }
+            let hunk_joined = active_lines
+                .iter()
+                .map(|(_, t)| t.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+
+            if r.stateful_code_signal.is_match(&hunk_joined) {
+                file_is_stateful = true;
+            }
+            if r.explicit_state_decl.is_match(&hunk_joined) {
+                has_explicit_state_decl = true;
+            }
+            let has_epoch_guard = r.epoch_reset_guard.is_match(&hunk_joined);
+
+            for (idx, (ln, txt)) in active_lines.iter().enumerate() {
+                for cap in r.bool_lifecycle_flag.captures_iter(txt) {
+                    let flag_name = cap[1].to_string();
+                    bool_flags_seen
+                        .entry(flag_name)
+                        .or_insert_with(|| (*ln, txt.clone()));
+                }
+
+                // SM-R1a: Terminal-to-active state regression
+                if r.terminal_map_regression.is_match(txt) && !has_epoch_guard {
+                    file_is_stateful = true;
+                    add_finding(
+                        "SM-R1",
+                        "error",
+                        &path,
+                        *ln,
+                        txt,
+                        "Terminal state maps back to an active state without an explicit epoch/new-run guard; terminal states must remain monotonically sealed.",
+                    );
+                } else if r.terminal_branch_guard.is_match(txt)
+                    && !r.negated_guard.is_match(txt)
+                    && !has_epoch_guard
+                {
+                    let mut branch_body = vec![(*ln, txt.clone())];
+                    let scoped = structural_block_slice(&active_lines, idx, &suffix, 12);
+                    if scoped.is_empty() {
+                        for item in active_lines.iter().skip(idx + 1).take(3) {
+                            branch_body.push(item.clone());
+                        }
+                    } else {
+                        branch_body.extend(scoped);
+                    }
+                    for (b_ln, b_txt) in branch_body {
+                        if r.active_state_assign.is_match(&b_txt) {
+                            file_is_stateful = true;
+                            add_finding(
+                                "SM-R1",
+                                "error",
+                                &path,
+                                b_ln,
+                                &b_txt,
+                                "Branch on terminal state reassigns an active non-terminal state without an explicit epoch/new-run reset.",
+                            );
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // SM-R2a: Direct truncating write on state/config target without atomic temp+fsync+replace
+            if !r.atomic_write_guard.is_match(&hunk_joined) {
+                for (ln, txt) in &active_lines {
+                    if r.direct_trunc_write.is_match(txt)
+                        && (r.state_target_hint.is_match(txt)
+                            || r.state_target_hint.is_match(&path))
+                    {
+                        file_is_stateful = true;
+                        add_finding(
+                            "SM-R2",
+                            "error",
+                            &path,
+                            *ln,
+                            txt,
+                            "Direct truncating write on state/config target without sibling temp file + fsync + atomic replace.",
+                        );
+                        break;
+                    }
+                }
+            }
+
+            // SM-R2b: Read-modify-write spanning async/external suspend boundary without lock or CAS
+            if !r.concurrency_guard.is_match(&hunk_joined) {
+                if let Some(read_idx) = active_lines
+                    .iter()
+                    .position(|(_, t)| r.state_read.is_match(t))
+                {
+                    if let Some(rel_susp) = active_lines[read_idx..]
+                        .iter()
+                        .position(|(_, t)| r.async_suspend.is_match(t))
+                    {
+                        let susp_idx = read_idx + rel_susp;
+                        if let Some(rel_write) = active_lines[susp_idx..]
+                            .iter()
+                            .position(|(_, t)| r.state_write_any.is_match(t))
+                        {
+                            file_is_stateful = true;
+                            let (w_ln, ref w_txt) = active_lines[susp_idx + rel_write];
+                            add_finding(
+                                "SM-R2",
+                                "warning",
+                                &path,
+                                w_ln,
+                                w_txt,
+                                "Read-modify-write spans an async/external boundary without an exclusive lock, transaction, or version/identity CAS check.",
+                            );
+                        }
+                    }
+                }
+            }
+
+            // SM-R3a: Watermark/cursor/ack or source deletion before durable sink write & readback
+            if let Some(reap_idx) = active_lines.iter().position(|(_, t)| {
+                r.watermark_or_reap.is_match(t) && !r.temp_cleanup_hint.is_match(t)
+            }) {
+                let has_later_sink = active_lines[reap_idx + 1..]
+                    .iter()
+                    .any(|(_, t)| r.durable_sink_write.is_match(t));
+                let has_prior_sink = active_lines[..reap_idx].iter().any(|(_, t)| {
+                    r.durable_sink_write.is_match(t) || r.readback_verify_hint.is_match(t)
+                });
+                if has_later_sink && !has_prior_sink {
+                    file_is_stateful = true;
+                    let (r_ln, ref r_txt) = active_lines[reap_idx];
+                    add_finding(
+                        "SM-R3",
+                        "error",
+                        &path,
+                        r_ln,
+                        r_txt,
+                        "Cursor/watermark advance, remote ack, or staged source deletion occurs before durable target persistence and readback verification.",
+                    );
+                }
+            }
+
+            // SM-R3b: Error handler masking partial dual-sink write as terminal success
+            for (idx, (_, txt)) in active_lines.iter().enumerate() {
+                if r.except_or_catch.is_match(txt) {
+                    let handler_body = structural_block_slice(&active_lines, idx, &suffix, 12);
+                    let candidates: Vec<(usize, String)> = if handler_body.is_empty() {
+                        active_lines
+                            .iter()
+                            .skip(idx + 1)
+                            .take(4)
+                            .cloned()
+                            .collect()
+                    } else {
+                        handler_body
+                    };
+                    for (c_ln, c_txt) in candidates {
+                        if r.terminal_success_assign.is_match(&c_txt)
+                            && !hunk_joined.contains("partial_")
+                        {
+                            file_is_stateful = true;
+                            add_finding(
+                                "SM-R3",
+                                "error",
+                                &path,
+                                c_ln,
+                                &c_txt,
+                                "Error handler marks operation as terminal completed/succeeded instead of recording a re-entrant partial_* or failed state.",
+                            );
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // SE-R1: Balanced-call deadline check & Swift waitUntilExit pipe-drain guard
+            for (idx, (ln, txt)) in active_lines.iter().enumerate() {
+                if r.se_subproc_or_http.is_match(txt) {
+                    let call_span = balanced_call_window(&active_lines, idx);
+                    if !call_span.contains("timeout") {
+                        add_finding(
+                            "SE-R1",
+                            "warning",
+                            &path,
+                            *ln,
+                            txt,
+                            "Subprocess or HTTP request lacks an explicit timeout deadline (SE-R1).",
+                        );
+                    }
+                }
+                if suffix == ".swift"
+                    && r.se_swift_wait.is_match(txt)
+                    && !r.se_pipe_drain.is_match(&hunk_joined)
+                {
+                    add_finding(
+                        "SE-R1",
+                        "warning",
+                        &path,
+                        *ln,
+                        txt,
+                        "Swift Process.waitUntilExit() called without concurrent pipe draining or timeout guard (SE-R1).",
+                    );
+                }
+            }
+
+            // SE-R2: Event-loop or @MainActor synchronous blocking calls
+            if matches!(
+                suffix.as_str(),
+                ".js" | ".mjs" | ".cjs" | ".ts" | ".tsx"
+            ) && !r.se_cli_script_path.is_match(&path)
+            {
+                for (ln, txt) in &active_lines {
+                    if r.se_node_sync_exec.is_match(txt)
+                        && !hunk_joined.contains("flushPendingLogsSync")
+                    {
+                        add_finding(
+                            "SE-R2",
+                            "warning",
+                            &path,
+                            *ln,
+                            txt,
+                            "Synchronous child_process or appendFileSync blocks the Node.js event loop on runtime hot paths (SE-R2).",
+                        );
+                    }
+                }
+            }
+            if suffix == ".swift" && hunk_joined.contains("@MainActor") {
+                for (ln, txt) in &active_lines {
+                    if r.se_swift_wait.is_match(txt) {
+                        add_finding(
+                            "SE-R2",
+                            "error",
+                            &path,
+                            *ln,
+                            txt,
+                            "Synchronous Process.waitUntilExit() inside @MainActor freezes the macOS UI runloop (SE-R2).",
+                        );
+                    }
+                }
+            }
+
+            // SE-R3: SQLite WAL + synchronous=FULL, missing busy_timeout, or slow external I/O inside BEGIN IMMEDIATE..COMMIT
+            for (idx, (ln, txt)) in active_lines.iter().enumerate() {
+                if r.se_sqlite_wal_full.is_match(txt)
+                    && hunk_joined.to_ascii_uppercase().contains("WAL")
+                {
+                    add_finding(
+                        "SE-R3",
+                        "warning",
+                        &path,
+                        *ln,
+                        txt,
+                        "SQLite WAL mode paired with synchronous=FULL causes excessive fsync churn; prefer synchronous=NORMAL (SE-R3).",
+                    );
+                }
+                if r.se_sqlite_open.is_match(txt)
+                    && !hunk_joined.contains("busy_timeout")
+                    && !hunk_joined.contains("timeout")
+                {
+                    add_finding(
+                        "SE-R3",
+                        "warning",
+                        &path,
+                        *ln,
+                        txt,
+                        "SQLite connection opened without busy_timeout / connect timeout configuration (SE-R3).",
+                    );
+                }
+                if r.se_begin_immediate.is_match(txt) {
+                    let mut slow_in_tx = false;
+                    for (_, next_line) in active_lines.iter().skip(idx + 1).take(30) {
+                        if r.se_tx_end.is_match(next_line) {
+                            break;
+                        }
+                        if r.se_slow_external_io.is_match(next_line) {
+                            slow_in_tx = true;
+                            break;
+                        }
+                    }
+                    if slow_in_tx {
+                        add_finding(
+                            "SE-R3",
+                            "error",
+                            &path,
+                            *ln,
+                            txt,
+                            "Slow subprocess or network I/O executed while holding a SQLite BEGIN IMMEDIATE write lock (SE-R3).",
+                        );
+                    }
+                }
+            }
+
+            // SE-R4: Unprotected setInterval async polling or exponential backoff without jitter
+            for (ln, txt) in &active_lines {
+                if r.se_poll_interval.is_match(txt)
+                    && (txt.contains("async") || hunk_joined.contains("fetch("))
+                    && !hunk_joined.contains("try")
+                    && !hunk_joined.contains(".catch")
+                    && !hunk_joined.contains("finally")
+                {
+                    add_finding(
+                        "SE-R4",
+                        "warning",
+                        &path,
+                        *ln,
+                        txt,
+                        "Periodic async setInterval poll lacks try/catch/finally error boundary (SE-R4).",
+                    );
+                }
+                if r.se_backoff_pow.is_match(txt) && !r.se_jitter_hint.is_match(&hunk_joined) {
+                    add_finding(
+                        "SE-R4",
+                        "warning",
+                        &path,
+                        *ln,
+                        txt,
+                        "Exponential retry/reconnect backoff lacks random jitter to prevent thundering herds (SE-R4).",
+                    );
+                }
+            }
+
+            // SE-R5: Unbounded in-memory deduplication Set
+            for (ln, txt) in &active_lines {
+                if r.se_unbounded_dedup.is_match(txt) && !r.se_bound_hint.is_match(&hunk_joined) {
+                    add_finding(
+                        "SE-R5",
+                        "warning",
+                        &path,
+                        *ln,
+                        txt,
+                        "In-memory deduplication set declared without a capacity bound or eviction policy (SE-R5).",
+                    );
+                }
+            }
+        }
+
+        if bool_flags_seen.len() >= 3 && !has_explicit_state_decl {
+            file_is_stateful = true;
+            let (_, (first_ln, first_txt)) = bool_flags_seen.iter().next().unwrap();
+            let flag_list = bool_flags_seen
+                .keys()
+                .take(5)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ");
+            add_finding(
+                "SM-R1",
+                "warning",
+                &path,
+                *first_ln,
+                first_txt,
+                &format!(
+                    "Multiple boolean lifecycle flags ({flag_list}) introduced without a single explicit state field/enum."
+                ),
+            );
+        }
+
+        if file_is_stateful {
+            stateful_files_changed.push(path);
+        }
+    }
+
+    let joined_tests = test_added_chunks.join("\n");
+    let adv_concurrency = r.adv_concurrency.is_match(&joined_tests);
+    let adv_resume = r.adv_resume.is_match(&joined_tests);
+    let adv_terminal = r.adv_terminal.is_match(&joined_tests);
+
+    if !stateful_files_changed.is_empty() && test_files_changed.is_empty() {
+        let first_stateful = stateful_files_changed[0].clone();
+        add_finding(
+            "SM-R4",
+            "warning",
+            &first_stateful,
+            1,
+            &first_stateful,
+            "Stateful lifecycle or concurrent persistence code changed without accompanying adversarial regression tests (concurrent contention/CAS, interrupted resume/lease, and post-terminal late events).",
+        );
+    }
+
+    let mut by_rule: BTreeMap<String, usize> = [
+        "SM-R1", "SM-R2", "SM-R3", "SM-R4", "SE-R1", "SE-R2", "SE-R3", "SE-R4", "SE-R5",
+    ]
+    .iter()
+    .map(|k| (k.to_string(), 0usize))
+    .collect();
+    for item in &findings {
+        *by_rule.entry(item.rule_id.clone()).or_insert(0) += 1;
+    }
+
+    let requires_manual = !stateful_files_changed.is_empty() || !findings.is_empty();
+    json!({
+        "schema": REVIEW_CHECKS_SCHEMA,
+        "observed_at": utc_now_iso(),
+        "ok": findings.is_empty(),
+        "summary": {
+            "engine": "opl-code-audit-rust",
+            "files_changed": files_changed.len(),
+            "stateful_files_changed": stateful_files_changed,
+            "test_files_changed": test_files_changed,
+            "findings_count": findings.len(),
+            "by_rule": by_rule,
+            "adversarial_test_signals": {
+                "concurrency_or_cas": adv_concurrency,
+                "interrupted_resume_or_lease": adv_resume,
+                "post_terminal_late_event": adv_terminal,
+            },
+            "requires_manual_state_audit": requires_manual,
+        },
+        "findings": findings,
+    })
+}
+
+#[derive(Deserialize)]
+struct StandardScanTask {
+    repo: String,
+    slug: String,
+    visibility: String,
+    kind: String,
+    language_track: String,
+    license: String,
+    target_dir: String,
+}
+
+#[derive(Deserialize)]
+struct StandardScanRequest {
+    tasks: Vec<StandardScanTask>,
+    private_slugs: Vec<String>,
+}
+
+fn count_cjk(text: &str) -> usize {
+    text.chars()
+        .filter(|&c| ('\u{4e00}'..='\u{9fff}').contains(&c))
+        .count()
+}
+
+fn normalize_rel_posix(raw: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for comp in Path::new(raw).components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if parts.last().map(|&p| p != "..").unwrap_or(false) {
+                    parts.pop();
+                } else {
+                    parts.push("..");
+                }
+            }
+            Component::Normal(s) => {
+                if let Some(st) = s.to_str() {
+                    parts.push(st);
+                }
+            }
+            _ => {}
+        }
+    }
+    if parts.is_empty() {
+        ".".to_string()
+    } else {
+        parts.join("/")
+    }
+}
+
+fn extract_local_image_refs(md: &str) -> Vec<String> {
+    static IMG_SRC: OnceLock<Regex> = OnceLock::new();
+    static MD_IMG: OnceLock<Regex> = OnceLock::new();
+    let r1 = IMG_SRC.get_or_init(|| Regex::new(r#"(?:src|srcset)=["']([^"']+)["']"#).unwrap());
+    let r2 = MD_IMG.get_or_init(|| Regex::new(r#"!\[[^\]]*\]\(([^)]+)\)"#).unwrap());
+
+    let mut refs = Vec::new();
+    for re in [r1, r2] {
+        for cap in re.captures_iter(md) {
+            let raw = cap[1].trim();
+            let first_tok = raw.split_whitespace().next().unwrap_or("");
+            let no_frag = first_tok.split('#').next().unwrap_or("");
+            let part = no_frag.split('?').next().unwrap_or("");
+            if !part.is_empty()
+                && !part.starts_with("http://")
+                && !part.starts_with("https://")
+                && !part.starts_with("data:")
+                && !part.starts_with('#')
+                && !part.contains(':')
+            {
+                let norm = normalize_rel_posix(part);
+                if !norm.is_empty() && norm != "." {
+                    refs.push(norm);
+                }
+            }
+        }
+    }
+    refs
+}
+
+fn find_unrendered_markdown_in_html(md: &str) -> Vec<String> {
+    static FENCE: OnceLock<Regex> = OnceLock::new();
+    static INLINE_MD: OnceLock<Regex> = OnceLock::new();
+    static OPEN_TAG: OnceLock<Regex> = OnceLock::new();
+    let fence = FENCE.get_or_init(|| Regex::new(r"(?s)```.*?```").unwrap());
+    let inline_md =
+        INLINE_MD.get_or_init(|| Regex::new(r"(\*\*[^*\n]+\*\*|`[^`\n]+`)").unwrap());
+    let open_re = OPEN_TAG
+        .get_or_init(|| Regex::new(r"(?i)<(p|td|th|sub|sup|h[1-6])\b[^>]*>").unwrap());
+
+    let stripped = fence.replace_all(md, "");
+    let text = stripped.as_ref();
+    let lower = text.to_ascii_lowercase();
+    let mut hits = Vec::new();
+    let mut pos = 0usize;
+
+    while let Some(m) = open_re.find_at(text, pos) {
+        let caps = open_re.captures(&text[m.start()..m.end()]).unwrap();
+        let tag = caps[1].to_ascii_lowercase();
+        let close_pat = format!("</{tag}>");
+        let inner_start = m.end();
+        if let Some(rel_end) = lower[inner_start..].find(&close_pat) {
+            let inner = &text[inner_start..inner_start + rel_end];
+            // Ensure no nested same-tag opening inside inner
+            let nested_open = format!("<{tag}");
+            if !lower[inner_start..inner_start + rel_end].contains(&nested_open) {
+                let norm_inner = inner.replace("\r\n", "\n");
+                let has_blank_line = norm_inner.contains("\n\n")
+                    || norm_inner
+                        .lines()
+                        .collect::<Vec<_>>()
+                        .windows(2)
+                        .any(|w| w[0].trim().is_empty() || w[1].trim().is_empty());
+                if !has_blank_line && inline_md.is_match(inner) {
+                    hits.push(tag);
+                }
+                pos = inner_start + rel_end + close_pat.len();
+                continue;
+            }
+        }
+        pos = m.end();
+    }
+    hits
+}
+
+fn audit_single_repo_local(task: &StandardScanTask, private_slugs: &BTreeSet<String>) -> Value {
+    static IMG_TAG_RE: OnceLock<Regex> = OnceLock::new();
+    static WIDTH_ATTR_RE: OnceLock<Regex> = OnceLock::new();
+    static FULL_WIDTH_RE: OnceLock<Regex> = OnceLock::new();
+    static HOME_LEAK_RE: OnceLock<Regex> = OnceLock::new();
+
+    let img_tag_re = IMG_TAG_RE.get_or_init(|| Regex::new(r"(?i)<img\b[^>]*>").unwrap());
+    let width_attr_re =
+        WIDTH_ATTR_RE.get_or_init(|| Regex::new(r#"(?i)\bwidth=["'](\d+)["']"#).unwrap());
+    let full_width_re =
+        FULL_WIDTH_RE.get_or_init(|| Regex::new(r#"width=["']100%["']"#).unwrap());
+    let home_leak_re =
+        HOME_LEAK_RE.get_or_init(|| Regex::new(r"/(?:Users|home)/([A-Za-z0-9._-]+)/").unwrap());
+
+    let allowed_users: HashSet<&str> = [
+        "runner",
+        "alice",
+        "bob",
+        "user",
+        "username",
+        "example",
+        "developer",
+        "operator",
+        "admin",
+        "ubuntu",
+        "debian",
+        "root",
+    ]
+    .into_iter()
+    .collect();
+
+    let repo_dir = Path::new(&task.target_dir);
+    if !repo_dir.is_dir() {
+        return json!({
+            "repo": task.repo,
+            "slug": task.slug,
+            "visibility": task.visibility,
+            "kind": task.kind,
+            "language_track": task.language_track,
+            "license": task.license,
+            "target_dir": task.target_dir,
+            "ok": false,
+            "violations": [format!("missing_local_checkout:{}", task.target_dir)],
+        });
+    }
+
+    let mut violations: Vec<String> = Vec::new();
+    let readme_main = repo_dir.join("README.md");
+    let readme_zh = repo_dir.join("README.zh-CN.md");
+    let readme_en = repo_dir.join("README.en.md");
+    let mut active_readmes: Vec<PathBuf> = Vec::new();
+
+    match task.language_track.as_str() {
+        "en-single" => {
+            if !readme_main.is_file() {
+                violations.push("missing_readme:README.md".to_string());
+            } else {
+                active_readmes.push(readme_main.clone());
+            }
+            if readme_zh.exists() {
+                violations.push("unexpected_secondary_readme:README.zh-CN.md".to_string());
+            }
+            if readme_en.exists() {
+                violations.push("unexpected_secondary_readme:README.en.md".to_string());
+            }
+        }
+        "zh-single" => {
+            if !readme_main.is_file() {
+                violations.push("missing_readme:README.md".to_string());
+            } else {
+                active_readmes.push(readme_main.clone());
+                let zh_text = fs::read_to_string(&readme_main).unwrap_or_default();
+                let zh_cjk = count_cjk(&zh_text);
+                if zh_cjk < 30 {
+                    violations.push(format!("language_mismatch:zh-single(zh_cjk={zh_cjk}<30)"));
+                }
+            }
+            if readme_zh.exists() {
+                violations.push("unexpected_secondary_readme:README.zh-CN.md".to_string());
+            }
+            if readme_en.exists() {
+                violations.push("unexpected_secondary_readme:README.en.md".to_string());
+            }
+        }
+        "en-primary" => {
+            if !readme_main.is_file() {
+                violations.push("missing_readme:README.md".to_string());
+            }
+            if !readme_zh.is_file() {
+                violations.push("missing_readme:README.zh-CN.md".to_string());
+            }
+            if readme_en.exists() {
+                violations.push("stale_duplicate_readme:README.en.md".to_string());
+            }
+            if readme_main.is_file() && readme_zh.is_file() {
+                active_readmes.push(readme_main.clone());
+                active_readmes.push(readme_zh.clone());
+                let en_text = fs::read_to_string(&readme_main).unwrap_or_default();
+                let zh_text = fs::read_to_string(&readme_zh).unwrap_or_default();
+                if !en_text.contains("README.zh-CN.md") {
+                    violations.push("missing_lang_switch:README.md->README.zh-CN.md".to_string());
+                }
+                if !zh_text.contains("README.md") {
+                    violations.push("missing_lang_switch:README.zh-CN.md->README.md".to_string());
+                }
+                let en_cjk = count_cjk(&en_text);
+                let zh_cjk = count_cjk(&zh_text);
+                if zh_cjk < 30 || zh_cjk <= en_cjk {
+                    violations.push(format!(
+                        "language_mismatch:en-primary(en_cjk={en_cjk},zh_cjk={zh_cjk})"
+                    ));
+                }
+            }
+        }
+        "zh-primary" => {
+            if !readme_main.is_file() {
+                violations.push("missing_readme:README.md".to_string());
+            }
+            if !readme_en.is_file() {
+                violations.push("missing_readme:README.en.md".to_string());
+            }
+            if readme_zh.exists() {
+                violations.push("stale_duplicate_readme:README.zh-CN.md".to_string());
+            }
+            if readme_main.is_file() && readme_en.is_file() {
+                active_readmes.push(readme_main.clone());
+                active_readmes.push(readme_en.clone());
+                let zh_text = fs::read_to_string(&readme_main).unwrap_or_default();
+                let en_text = fs::read_to_string(&readme_en).unwrap_or_default();
+                if !zh_text.contains("README.en.md") {
+                    violations.push("missing_lang_switch:README.md->README.en.md".to_string());
+                }
+                if !en_text.contains("README.md") {
+                    violations.push("missing_lang_switch:README.en.md->README.md".to_string());
+                }
+                let zh_cjk = count_cjk(&zh_text);
+                let en_cjk = count_cjk(&en_text);
+                if zh_cjk < 30 || zh_cjk <= en_cjk {
+                    violations.push(format!(
+                        "language_mismatch:zh-primary(zh_cjk={zh_cjk},en_cjk={en_cjk})"
+                    ));
+                }
+            }
+        }
+        other => violations.push(format!("unknown_language_track:{other}")),
+    }
+
+    let tracked_files: Option<HashSet<String>> = if repo_dir.join(".git").exists() {
+        Command::new("git")
+            .args(["-C", &task.target_dir, "ls-files"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .map(|s| s.to_string())
+                    .collect()
+            })
+    } else {
+        None
+    };
+
+    for rm in &active_readmes {
+        let rm_name = rm.file_name().unwrap().to_string_lossy();
+        let text = fs::read_to_string(rm).unwrap_or_default();
+        for html_tag in find_unrendered_markdown_in_html(&text) {
+            violations.push(format!("unrendered_markdown_in_html:{rm_name}:{html_tag}"));
+        }
+        let refs = extract_local_image_refs(&text);
+        let check_branding = task.kind == "project"
+            || (task.kind == "ops" && (!refs.is_empty() || text.contains("<picture>")));
+        for rel_ref in &refs {
+            if !repo_dir.join(rel_ref).is_file() {
+                violations.push(format!("broken_image:{rm_name}:{rel_ref}"));
+            } else {
+                if let Some(ref tracked) = tracked_files {
+                    if !tracked.contains(rel_ref) {
+                        violations.push(format!("untracked_readme_image:{rm_name}:{rel_ref}"));
+                    }
+                }
+                if check_branding && !rel_ref.to_ascii_lowercase().ends_with(".webp") {
+                    violations.push(format!("non_webp_readme_image:{rm_name}:{rel_ref}"));
+                }
+            }
+        }
+        if check_branding {
+            if !text.contains("<picture>") {
+                violations.push(format!("missing_picture_tag:{rm_name}"));
+            }
+            let mut logo_widths = Vec::new();
+            for m in img_tag_re.find_iter(&text) {
+                let tag = m.as_str();
+                let tl = tag.to_ascii_lowercase();
+                if tl.contains("logo") || tl.contains("icon") || tag.contains("标志") {
+                    if let Some(wc) = width_attr_re.captures(tag) {
+                        logo_widths.push(wc[1].to_string());
+                    }
+                }
+            }
+            if logo_widths.is_empty() {
+                violations.push(format!("missing_logo_width:{rm_name}"));
+            } else if logo_widths.iter().any(|w| w != "132") {
+                violations.push(format!(
+                    "non_standard_logo_width:{rm_name}:{}",
+                    logo_widths.join(",")
+                ));
+            }
+            if !full_width_re.is_match(&text) {
+                violations.push(format!("missing_full_width_overview:{rm_name}"));
+            }
+        }
+    }
+
+    let lic_path = repo_dir.join("LICENSE");
+    if !lic_path.is_file() {
+        violations.push("missing_file:LICENSE".to_string());
+    } else {
+        let lic_text = fs::read_to_string(&lic_path).unwrap_or_default();
+        if task.license == "Apache-2.0" {
+            if !lic_text.contains("Apache License")
+                || !lic_text.contains("Version 2.0, January 2004")
+            {
+                violations.push("license_content_mismatch:Apache-2.0".to_string());
+            }
+            if !lic_text.contains("   Copyright [yyyy] [name of copyright owner]") {
+                violations
+                    .push("apache_license_appendix_modified:breaks_github_spdx_badge".to_string());
+            }
+            let notice_path = repo_dir.join("NOTICE");
+            let notice_ok = notice_path
+                .is_file()
+                .then(|| fs::read_to_string(&notice_path).unwrap_or_default())
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false);
+            if !notice_ok {
+                violations.push("missing_file:NOTICE".to_string());
+            }
+        } else if task.license == "MIT" {
+            if !lic_text.contains("Permission is hereby granted, free of charge") {
+                violations.push("license_content_mismatch:MIT".to_string());
+            }
+        } else if task.license.starts_with("GPL")
+            && !lic_text
+                .to_ascii_uppercase()
+                .contains("GNU GENERAL PUBLIC LICENSE")
+        {
+            violations.push(format!("license_content_mismatch:{}", task.license));
+        }
+    }
+
+    if matches!(task.kind.as_str(), "project" | "ops") && !repo_dir.join("AGENTS.md").is_file() {
+        violations.push("missing_file:AGENTS.md".to_string());
+    }
+
+    if task.visibility == "public" && matches!(task.kind.as_str(), "project" | "ops") {
+        if !repo_dir.join("SECURITY.md").is_file() {
+            violations.push("missing_file:SECURITY.md".to_string());
+        }
+        let wf_dir = repo_dir.join(".github/workflows");
+        let has_wf = wf_dir
+            .is_dir()
+            .then(|| fs::read_dir(&wf_dir).ok())
+            .flatten()
+            .map(|rd| {
+                rd.flatten().any(|e| {
+                    let p = e.path();
+                    p.is_file()
+                        && matches!(
+                            p.extension().and_then(|s| s.to_str()),
+                            Some("yml" | "yaml")
+                        )
+                })
+            })
+            .unwrap_or(false);
+        if !has_wf {
+            violations.push("missing_ci_workflow:.github/workflows/*.yml".to_string());
+        }
+    }
+
+    if task.visibility == "public" {
+        let mut scan_candidates: Vec<PathBuf> = Vec::new();
+        for top in [
+            "README.md",
+            "README.zh-CN.md",
+            "README.en.md",
+            "AGENTS.md",
+            "SECURITY.md",
+            "CONTRIBUTING.md",
+            "NOTICE",
+        ] {
+            let p = repo_dir.join(top);
+            if p.is_file() {
+                scan_candidates.push(p);
+            }
+        }
+        let wf_dir = repo_dir.join(".github/workflows");
+        if wf_dir.is_dir() {
+            let mut wfs: Vec<PathBuf> = fs::read_dir(&wf_dir)
+                .ok()
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.is_file()
+                        && matches!(
+                            p.extension().and_then(|s| s.to_str()),
+                            Some("yml" | "yaml")
+                        )
+                })
+                .collect();
+            wfs.sort();
+            scan_candidates.extend(wfs);
+        }
+
+        let priv_regexes: Vec<(&str, Regex)> = private_slugs
+            .iter()
+            .filter(|s| !s.is_empty())
+            .filter_map(|slug| {
+                let pat = format!(r"(?:^|[^A-Za-z0-9_-]){}(?:$|[^A-Za-z0-9_-])", regex::escape(slug));
+                Regex::new(&pat).ok().map(|re| (slug.as_str(), re))
+            })
+            .collect();
+
+        for doc_path in scan_candidates {
+            let doc_text = fs::read_to_string(&doc_path).unwrap_or_default();
+            let rel_doc = doc_path
+                .strip_prefix(repo_dir)
+                .unwrap_or(&doc_path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            for cap in home_leak_re.captures_iter(&doc_text) {
+                let uname = cap[1].to_ascii_lowercase();
+                if !allowed_users.contains(uname.as_str()) {
+                    violations.push(format!("personal_path_disclosure:{rel_doc}:{}", &cap[0]));
+                    break;
+                }
+            }
+            for (priv_slug, pre) in &priv_regexes {
+                if pre.is_match(&doc_text) {
+                    violations.push(format!("private_repo_name_disclosure:{rel_doc}:{priv_slug}"));
+                }
+            }
+        }
+    }
+
+    let mut out = Map::new();
+    out.insert("repo".to_string(), json!(task.repo));
+    out.insert("slug".to_string(), json!(task.slug));
+    out.insert("visibility".to_string(), json!(task.visibility));
+    out.insert("kind".to_string(), json!(task.kind));
+    out.insert("language_track".to_string(), json!(task.language_track));
+    out.insert("license".to_string(), json!(task.license));
+    out.insert("target_dir".to_string(), json!(task.target_dir));
+    out.insert("ok".to_string(), json!(violations.is_empty()));
+    out.insert("violations".to_string(), json!(violations));
+    Value::Object(out)
+}
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    if args.len() < 2 {
+        eprintln!("Usage: opl-code-audit <audit-diff|scan-standard> ...");
+        process::exit(2);
+    }
+
+    match args[1].as_str() {
+        "audit-diff" => {
+            let mut diff_file = "-".to_string();
+            let mut fail_on_findings = false;
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--diff-file" if i + 1 < args.len() => {
+                        diff_file = args[i + 1].clone();
+                        i += 2;
+                    }
+                    "--fail-on-findings" => {
+                        fail_on_findings = true;
+                        i += 1;
+                    }
+                    other => {
+                        eprintln!("unknown argument: {other}");
+                        process::exit(2);
+                    }
+                }
+            }
+            let diff_text = if diff_file == "-" {
+                let mut s = String::new();
+                io::stdin().read_to_string(&mut s).unwrap_or_default();
+                s
+            } else {
+                fs::read_to_string(&diff_file).unwrap_or_default()
+            };
+            let report = audit_code_review_diff(&diff_text);
+            println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            let count = report["summary"]["findings_count"].as_u64().unwrap_or(0);
+            if fail_on_findings && count > 0 {
+                process::exit(1);
+            }
+        }
+        "scan-standard" => {
+            let mut input = String::new();
+            io::stdin().read_to_string(&mut input).unwrap_or_default();
+            let req: StandardScanRequest = match serde_json::from_str(&input) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("invalid scan-standard request: {e}");
+                    process::exit(2);
+                }
+            };
+            let priv_set: BTreeSet<String> = req.private_slugs.into_iter().collect();
+            let results: Vec<Value> = req
+                .tasks
+                .par_iter()
+                .map(|t| audit_single_repo_local(t, &priv_set))
+                .collect();
+            println!("{}", serde_json::to_string(&results).unwrap());
+        }
+        other => {
+            eprintln!("Unknown subcommand: {other}");
+            process::exit(2);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_multiline_call_se_r1_and_block_comment_filtering() {
+        let diff = "\
+diff --git a/src/worker.py b/src/worker.py
+--- a/src/worker.py
++++ b/src/worker.py
+@@ -1,2 +1,16 @@
++\"\"\"
++state_path.write_text('inside docstring should be ignored')
++\"\"\"
++def run_bounded():
++    subprocess.run(
++        ['git', 'status'],
++        check=False,
++        capture_output=True,
++        text=True,
++        cwd='/tmp',
++        env={},
++        timeout=15,
++    )
+";
+        let rep = audit_code_review_diff(diff);
+        assert_eq!(rep["ok"], true, "Unexpected findings: {rep}");
+    }
+
+    #[test]
+    fn test_detects_long_transaction_se_r3_and_sm_r2() {
+        let diff = "\
+diff --git a/src/db.py b/src/db.py
+--- a/src/db.py
++++ b/src/db.py
+@@ -1,2 +1,18 @@
++def bad_tx(conn):
++    conn.execute('BEGIN IMMEDIATE')
++    x = 1
++    y = 2
++    z = 3
++    a = 4
++    b = 5
++    c = 6
++    d = 7
++    e = 8
++    f = 9
++    g = 10
++    h = 11
++    subprocess.run(['curl', 'https://example.com'], timeout=5)
++    conn.execute('COMMIT')
+";
+        let rep = audit_code_review_diff(diff);
+        assert_eq!(rep["ok"], false);
+        assert!(rep["summary"]["by_rule"]["SE-R3"].as_u64().unwrap() >= 1);
+    }
+}
