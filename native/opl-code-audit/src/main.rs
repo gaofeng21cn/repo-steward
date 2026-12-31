@@ -405,7 +405,7 @@ fn evaluate_workflow_concurrency_and_triggers(raw_yaml: &str) -> WorkflowConcurr
     static DEFAULT_BR_RE: OnceLock<Regex> = OnceLock::new();
     static DEFAULT_ONLY_RE: OnceLock<Regex> = OnceLock::new();
 
-    let top_conc_re = TOP_CONC_RE.get_or_init(|| Regex::new(r"^concurrency\s*:").unwrap());
+    let top_conc_re = TOP_CONC_RE.get_or_init(|| Regex::new(r"^\s{0,6}concurrency\s*:").unwrap());
     let top_on_re = TOP_ON_RE.get_or_init(|| Regex::new(r#"^(?:'on'|"on"|on)\s*:"#).unwrap());
     let cancel_true_re =
         CANCEL_TRUE_RE.get_or_init(|| Regex::new(r"(?i)^cancel-in-progress\s*:\s*true\s*$").unwrap());
@@ -2316,6 +2316,11 @@ diff --git a/src/db.py b/src/db.py
         fs::write(
             tmp.join(".github/workflows/ci.yml"),
             "name: CI\non:\n  push:\n    branches: [main]\n  pull_request:\nconcurrency:\n  group: ci-${{ github.event.pull_request.number || github.ref }}\n  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: pytest -q\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.join(".github/workflows/deploy-web.yml"),
+            "name: Deploy\non:\n  push:\n    branches: [main]\njobs:\n  deploy:\n    runs-on: ubuntu-latest\n    concurrency:\n      group: deploy-prod\n      cancel-in-progress: false\n    steps:\n      - run: echo deploy\n",
         )
         .unwrap();
         fs::write(

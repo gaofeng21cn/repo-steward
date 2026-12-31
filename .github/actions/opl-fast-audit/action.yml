@@ -93,7 +93,7 @@ runs:
                 raw_wf = fp.read_text(encoding="utf-8", errors="ignore")
                 wf_texts.append(raw_wf)
                 clines = [strip_yaml_comment(ln).rstrip() for ln in raw_wf.splitlines()]
-                has_top_conc = any(re.match(r"^concurrency\s*:", ln) for ln in clines)
+                has_top_conc = any(re.match(r"^\s{0,6}concurrency\s*:", ln) for ln in clines)
                 has_pr = has_push = has_release = push_filtered = False
                 push_has_branches = push_has_tags = push_mentions_default = push_ignores_default = False
                 in_on = in_push = in_branches = in_branches_ignore = in_top_conc = False
@@ -104,7 +104,7 @@ runs:
                     if not st:
                         continue
                     ind = len(ln) - len(ln.lstrip(" "))
-                    if re.match(r"^concurrency\s*:", ln):
+                    if re.match(r"^\s{0,6}concurrency\s*:", ln):
                         in_top_conc = True
                         conc_ind = ind
                         continue

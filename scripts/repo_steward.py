@@ -887,7 +887,7 @@ def _evaluate_workflow_concurrency_and_triggers(raw_yaml: str) -> dict[str, Any]
         if not st:
             continue
         ind = len(ln) - len(ln.lstrip(" "))
-        if re.match(r"^concurrency\s*:", ln):
+        if re.match(r"^\s{0,6}concurrency\s*:", ln):
             has_top_concurrency = True
             in_top_conc = True
             conc_ind = ind
@@ -2616,7 +2616,7 @@ def _scan_workflow_hygiene(repo_label: str, wf_path: Path) -> list[dict[str, Any
     code_lines = [_strip_yaml_comment(ln).rstrip() for ln in raw_lines]
 
     has_top_permissions = any(re.match(r"^permissions\s*:", ln) for ln in code_lines)
-    has_top_concurrency = any(re.match(r"^concurrency\s*:", ln) for ln in code_lines)
+    has_top_concurrency = any(re.match(r"^\s{0,6}concurrency\s*:", ln) for ln in code_lines)
 
     if not has_top_permissions:
         add("missing_permissions", None, "Workflow lacks top-level permissions declaration")
