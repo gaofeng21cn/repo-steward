@@ -25,6 +25,7 @@ SNAPSHOT_SCHEMA = "repo-steward.snapshot.v1"
 FOLD_SCHEMA = "repo-steward.fold.v1"
 STANDARD_AUDIT_SCHEMA = "repo-steward.standard-audit.v1"
 REVIEW_CHECKS_SCHEMA = "repo-steward.review-checks.v1"
+CI_HYGIENE_SCHEMA = "repo-steward.ci-hygiene.v1"
 DEFAULT_CONFIG_PATH = Path.home() / ".config" / "repo-steward" / "config.json"
 DEFAULT_RETENTION_DAYS = 14
 DEFAULT_MEMORY_MAX_BYTES = 12288
@@ -1712,6 +1713,20 @@ def build_parser() -> argparse.ArgumentParser:
         help="Exit with code 1 when one or more review findings are detected",
     )
 
+    p_ci = sub.add_parser(
+        "audit-ci",
+        help="read-only hygiene patrol for .github/workflows/*.yml across local checkouts",
+    )
+    add_common(p_ci)
+    p_ci.add_argument("--repo-dir", action="append", default=[], help="Local repository directory to scan (repeatable)")
+    p_ci.add_argument("--workspace-root", help="Scan child directories containing .github/workflows")
+    p_ci.add_argument("--output", default="-", help="Output path for JSON report, or '-' for stdout")
+    p_ci.add_argument(
+        "--fail-on-findings",
+        action="store_true",
+        help="Exit with code 1 when one or more CI hygiene findings are detected",
+    )
+
     return root
 
 
@@ -2094,6 +2109,217 @@ def audit_repo_standard(
     }
 
 
+_LEGACY_ACTION_TAG_RE = re.compile(r"uses:\s*['\"]?[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@v[1-5](?:\.[0-9]+)*['\"]?(?:\s|$|#)")
+_DEPRECATED_RUNNER_RE = re.compile(r"\b(ubuntu-20\.04|ubuntu-22\.04|macos-12|macos-13|windows-2019)\b")
+
+
+def _strip_yaml_comment(line: str) -> str:
+    in_single = False
+    in_double = False
+    for idx, ch in enumerate(line):
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif ch == "#" and not in_single and not in_double:
+            return line[:idx]
+    return line
+
+
+def _scan_workflow_hygiene(repo_label: str, wf_path: Path) -> list[dict[str, Any]]:
+    text = wf_path.read_text(encoding="utf-8", errors="replace")
+    rel = f".github/workflows/{wf_path.name}"
+    findings: list[dict[str, Any]] = []
+
+    def add(rule: str, line_no: int | None, detail: str) -> None:
+        findings.append(
+            {
+                "repo": repo_label,
+                "workflow": rel,
+                "rule": rule,
+                "line": line_no,
+                "detail": detail,
+            }
+        )
+
+    raw_lines = text.splitlines()
+    code_lines = [_strip_yaml_comment(ln).rstrip() for ln in raw_lines]
+
+    has_top_permissions = any(re.match(r"^permissions\s*:", ln) for ln in code_lines)
+    has_top_concurrency = any(re.match(r"^concurrency\s*:", ln) for ln in code_lines)
+
+    if not has_top_permissions:
+        add("missing_permissions", None, "Workflow lacks top-level permissions declaration")
+
+    # Inspect triggers under top-level `on:`
+    has_pr = False
+    has_push = False
+    push_has_filter = False
+    in_on = False
+    on_inline = ""
+    on_indent = 0
+    in_push = False
+    push_indent = 0
+    for ln in code_lines:
+        stripped = ln.strip()
+        if not stripped:
+            continue
+        indent = len(ln) - len(ln.lstrip(" "))
+        if re.match(r"^(?:'on'|\"on\"|on)\s*:", ln):
+            in_on = True
+            on_indent = indent
+            on_inline = ln.split(":", 1)[1].strip()
+            if "pull_request" in on_inline:
+                has_pr = True
+            if re.search(r"\bpush\b", on_inline):
+                has_push = True
+            continue
+        if in_on:
+            if indent <= on_indent:
+                in_on = False
+                in_push = False
+            else:
+                if re.match(r"^pull_request(_target)?\s*:", stripped):
+                    has_pr = True
+                    in_push = False
+                elif re.match(r"^push\s*:", stripped):
+                    has_push = True
+                    in_push = True
+                    push_indent = indent
+                    after = stripped.split(":", 1)[1].strip()
+                    if after:
+                        push_has_filter = True
+                elif in_push:
+                    if indent <= push_indent:
+                        in_push = False
+                    elif re.match(r"^(branches|branches-ignore|tags|tags-ignore|paths|paths-ignore)\s*:", stripped):
+                        push_has_filter = True
+                elif indent <= on_indent + 2:
+                    in_push = False
+
+    if (has_pr or has_push) and not has_top_concurrency:
+        add("missing_concurrency", None, "Push/pull_request workflow lacks top-level concurrency group")
+    if has_pr and has_push and not push_has_filter:
+        add("unfiltered_push_pull_request", None, "Both push (unfiltered) and pull_request trigger duplicate runs")
+
+    # Line-level checks (tags, deprecated runners, legacy Node 24 env)
+    for idx, ln in enumerate(code_lines, start=1):
+        stripped = ln.strip()
+        if not stripped:
+            continue
+        if "FORCE_JAVASCRIPT_ACTIONS_TO_NODE24" in stripped:
+            add("legacy_node24_env", idx, "Remove obsolete FORCE_JAVASCRIPT_ACTIONS_TO_NODE24 override")
+        if _LEGACY_ACTION_TAG_RE.search(stripped):
+            add("legacy_action_tag", idx, stripped[:120])
+        if re.match(r"^runs-on\s*:", stripped):
+            m = _DEPRECATED_RUNNER_RE.search(stripped)
+            if m:
+                add("deprecated_runner", idx, f"Deprecated runner label: {m.group(1)}")
+
+    # Job-level timeout-minutes check (ignore reusable workflow caller jobs with `uses:`)
+    in_jobs = False
+    jobs_indent = 0
+    cur_job: str | None = None
+    cur_job_indent: int | None = None
+    cur_job_line = 0
+    cur_job_has_timeout = False
+    cur_job_is_caller = False
+
+    def flush_job() -> None:
+        if cur_job and not cur_job_is_caller and not cur_job_has_timeout:
+            add("missing_timeout", cur_job_line, f"Job '{cur_job}' lacks timeout-minutes")
+
+    for idx, ln in enumerate(code_lines, start=1):
+        stripped = ln.strip()
+        if not stripped:
+            continue
+        indent = len(ln) - len(ln.lstrip(" "))
+        if re.match(r"^jobs\s*:", ln):
+            in_jobs = True
+            jobs_indent = indent
+            continue
+        if in_jobs:
+            if indent <= jobs_indent:
+                flush_job()
+                cur_job = None
+                in_jobs = False
+                continue
+            if cur_job_indent is None and re.match(r"^[A-Za-z0-9_-]+\s*:", stripped):
+                cur_job_indent = indent
+            if cur_job_indent is not None and indent == cur_job_indent and re.match(r"^[A-Za-z0-9_-]+\s*:", stripped):
+                flush_job()
+                cur_job = stripped.split(":", 1)[0].strip()
+                cur_job_line = idx
+                cur_job_has_timeout = False
+                cur_job_is_caller = False
+            elif cur_job and cur_job_indent is not None and indent > cur_job_indent:
+                if indent <= cur_job_indent + 4 and re.match(r"^timeout-minutes\s*:", stripped):
+                    cur_job_has_timeout = True
+                if indent <= cur_job_indent + 4 and re.match(r"^uses\s*:", stripped):
+                    cur_job_is_caller = True
+    flush_job()
+
+    # Step-level upload-artifact retention-days check
+    for idx, ln in enumerate(code_lines, start=1):
+        stripped = ln.strip()
+        if "actions/upload-artifact@" not in stripped:
+            continue
+        step_indent = len(ln) - len(ln.lstrip(" "))
+        if stripped.startswith("- "):
+            step_indent += 2
+        has_retention = False
+        for nxt in code_lines[idx:]:
+            ns = nxt.strip()
+            if not ns:
+                continue
+            ni = len(nxt) - len(nxt.lstrip(" "))
+            if ns.startswith("- ") and ni <= step_indent - 2:
+                break
+            if ni < step_indent - 2:
+                break
+            if re.match(r"^retention-days\s*:", ns):
+                has_retention = True
+                break
+        if not has_retention:
+            add("missing_artifact_retention", idx, "upload-artifact step lacks retention-days")
+
+    return findings
+
+
+def audit_ci_workflows(repo_dirs: Sequence[Path]) -> dict[str, Any]:
+    """Read-only hygiene patrol for GitHub Actions workflows across local repository checkouts."""
+    all_findings: list[dict[str, Any]] = []
+    workflow_count = 0
+    seen: set[Path] = set()
+    for raw_dir in repo_dirs:
+        repo_dir = raw_dir.expanduser().resolve()
+        if repo_dir in seen:
+            continue
+        seen.add(repo_dir)
+        wf_dir = repo_dir / ".github" / "workflows"
+        if not wf_dir.is_dir():
+            continue
+        for wf in sorted(wf_dir.iterdir()):
+            if wf.is_file() and wf.suffix in {".yml", ".yaml"}:
+                workflow_count += 1
+                all_findings.extend(_scan_workflow_hygiene(repo_dir.name, wf))
+    by_rule: dict[str, int] = {}
+    for item in all_findings:
+        rule = str(item["rule"])
+        by_rule[rule] = by_rule.get(rule, 0) + 1
+    return {
+        "schema": CI_HYGIENE_SCHEMA,
+        "observed_at": utc_now(),
+        "summary": {
+            "repositories": len(seen),
+            "workflows": workflow_count,
+            "findings_count": len(all_findings),
+            "by_rule": by_rule,
+        },
+        "findings": all_findings,
+    }
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
@@ -2264,6 +2490,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:
             diff_text = Path(args.diff_file).expanduser().read_text(encoding="utf-8", errors="replace")
         report = audit_code_review_diff(diff_text)
+        write_json(report, args.output)
+        if args.fail_on_findings and report["summary"]["findings_count"] > 0:
+            return 1
+        return 0
+
+    if args.command == "audit-ci":
+        targets: list[Path] = [Path(p).expanduser() for p in args.repo_dir]
+        if args.workspace_root:
+            ws = Path(args.workspace_root).expanduser()
+            if ws.is_dir():
+                for child in sorted(ws.iterdir()):
+                    if child.is_dir() and (child / ".github" / "workflows").is_dir():
+                        targets.append(child)
+        report = audit_ci_workflows(targets)
         write_json(report, args.output)
         if args.fail_on_findings and report["summary"]["findings_count"] > 0:
             return 1
