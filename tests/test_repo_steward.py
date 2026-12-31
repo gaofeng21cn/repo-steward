@@ -727,6 +727,91 @@ class RepoStewardTests(unittest.TestCase):
         with mock.patch.dict(rs.os.environ, {"REPO_STEWARD_DISABLE_NATIVE": "1"}):
             self.assertIsNone(rs._resolve_native_code_audit_bin())
 
+    def test_audit_ci_workflows_flags_hygiene_regressions_and_accepts_clean_yaml(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bad_wf_dir = root / "bad-repo" / ".github" / "workflows"
+            bad_wf_dir.mkdir(parents=True)
+            (bad_wf_dir / "ci.yml").write_text(
+                "\n".join(
+                    [
+                        "name: CI",
+                        "on:",
+                        "  push:",
+                        "  pull_request:",
+                        "env:",
+                        "  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true",
+                        "jobs:",
+                        "  build:",
+                        "    runs-on: ubuntu-22.04",
+                        "    steps:",
+                        "      - uses: actions/checkout@v4",
+                        "      - uses: actions/upload-artifact@v4",
+                        "        with:",
+                        "          name: out",
+                        "          path: dist/",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            clean_wf_dir = root / "clean-repo" / ".github" / "workflows"
+            clean_wf_dir.mkdir(parents=True)
+            (clean_wf_dir / "ci.yml").write_text(
+                "\n".join(
+                    [
+                        "name: CI",
+                        "on:",
+                        "  push:",
+                        "    branches: [main]",
+                        "  pull_request:",
+                        "permissions:",
+                        "  contents: read",
+                        "concurrency:",
+                        "  group: ${{ github.workflow }}-${{ github.ref }}",
+                        "  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}",
+                        "jobs:",
+                        "  check:",
+                        "    runs-on: ubuntu-slim",
+                        "    timeout-minutes: 10",
+                        "    steps:",
+                        "      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1",
+                        "      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2",
+                        "        with:",
+                        "          name: out",
+                        "          path: dist/",
+                        "          retention-days: 7",
+                        "  delegate:",
+                        "    uses: org/central/.github/workflows/reusable.yml@0123456789abcdef0123456789abcdef01234567",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            report = rs.audit_ci_workflows([root / "bad-repo", root / "clean-repo"])
+            self.assertEqual(report["schema"], rs.CI_HYGIENE_SCHEMA)
+            self.assertEqual(report["summary"]["workflows"], 2)
+            by_rule = report["summary"]["by_rule"]
+            for expected_rule in (
+                "missing_permissions",
+                "missing_concurrency",
+                "unfiltered_push_pull_request",
+                "legacy_node24_env",
+                "legacy_action_tag",
+                "deprecated_runner",
+                "missing_timeout",
+                "missing_artifact_retention",
+            ):
+                self.assertGreaterEqual(by_rule.get(expected_rule, 0), 1, expected_rule)
+            clean_findings = [f for f in report["findings"] if f["repo"] == "clean-repo"]
+            self.assertEqual(clean_findings, [])
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = rs.main(["audit-ci", "--repo-dir", str(root / "bad-repo"), "--fail-on-findings"])
+            self.assertEqual(rc, 1)
+
 
 if __name__ == "__main__":
     unittest.main()
