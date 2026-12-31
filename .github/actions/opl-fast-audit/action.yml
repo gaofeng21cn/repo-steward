@@ -1,0 +1,65 @@
+name: OPL Fast Repository Hygiene & Contract Audit
+description: Centralized lightweight composite action checking Markdown relative links, file:// URIs, docs/README.md index, and manifest JSON syntax.
+inputs:
+  repo-dir:
+    description: Target repository directory
+    required: false
+    default: "."
+  public-repo:
+    description: Enable public-release credential pattern guard
+    required: false
+    default: "false"
+runs:
+  using: "composite"
+  steps:
+    - name: Run OPL Fast Repository Hygiene Check
+      shell: bash
+      env:
+        TARGET_DIR: ${{ inputs.repo-dir }}
+        IS_PUBLIC: ${{ inputs.public-repo }}
+      run: |
+        set -euo pipefail
+        if command -v opl-code-audit >/dev/null 2>&1; then
+          PUB_FLAG=""
+          [[ "$IS_PUBLIC" == "true" ]] && PUB_FLAG="--public"
+          opl-code-audit audit-hygiene --repo-dir "$TARGET_DIR" $PUB_FLAG --fail-on-findings
+        else
+          python3 - "$TARGET_DIR" "$IS_PUBLIC" <<'PY'
+        import json, re, subprocess, sys
+        from pathlib import Path
+        root = Path(sys.argv[1]).resolve()
+        check_pub = sys.argv[2].lower() == "true"
+        tracked = subprocess.check_output(["git", "ls-files"], cwd=str(root), text=True).splitlines()
+        link_re = re.compile(r"\]\(([^)\s]+)(?:\s+[^)]*)?\)")
+        sec_re = re.compile(r"(ghp_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|sk-proj-[A-Za-z0-9_-]{30,})")
+        errors = []
+        for rel in tracked:
+            fp = root / rel
+            if not fp.is_file():
+                continue
+            if rel.endswith(".md"):
+                lines, in_fence = [], False
+                for ln in fp.read_text(errors="ignore").splitlines():
+                    if ln.lstrip().startswith(("```", "~~~")):
+                        in_fence = not in_fence
+                        continue
+                    if not in_fence:
+                        lines.append(ln)
+                for m in link_re.finditer("\\n".join(lines)):
+                    t = m.group(1).strip("<>")
+                    if t.startswith("file://"):
+                        errors.append(f"{rel}: file:// URI {t}")
+                    elif t and not t.startswith(("#", "mailto:", "data:")) and "://" not in t:
+                        p = t.split("#")[0].split("?")[0]
+                        if p and not ((root / p.lstrip("/")) if p.startswith("/") else (fp.parent / p)).exists():
+                            errors.append(f"{rel}: broken link {p}")
+            if rel in ("package.json", "opl-package.json"):
+                json.loads(fp.read_text(encoding="utf-8"))
+            if check_pub and "test" not in rel.lower() and fp.stat().st_size < 1_000_000:
+                if sec_re.search(fp.read_text(errors="ignore")):
+                    errors.append(f"{rel}: leaked token pattern")
+        if errors:
+            raise SystemExit("Hygiene violations:\\n" + "\\n".join(errors))
+        print(f"OK: {len(tracked)} tracked files verified.")
+        PY
+        fi

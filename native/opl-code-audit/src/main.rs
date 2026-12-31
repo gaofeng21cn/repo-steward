@@ -1477,10 +1477,151 @@ fn audit_single_repo_local(task: &StandardScanTask, private_slugs: &BTreeSet<Str
     Value::Object(out)
 }
 
+
+fn strip_fenced_code_blocks(md: &str) -> String {
+    let mut out = String::with_capacity(md.len());
+    let mut in_fence = false;
+    for line in md.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            out.push('\n');
+            continue;
+        }
+        if !in_fence {
+            out.push_str(line);
+        }
+        out.push('\n');
+    }
+    out
+}
+
+pub fn audit_repo_hygiene(repo_dir: &Path, check_public: bool) -> Value {
+    let mut findings: Vec<Value> = Vec::new();
+    let tracked_out = process::Command::new("git")
+        .args(["ls-files"])
+        .current_dir(repo_dir)
+        .output();
+    let tracked: Vec<String> = match tracked_out {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout)
+            .lines()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        _ => Vec::new(),
+    };
+
+    let md_link_re = Regex::new(r"\]\(([^)\s]+)(?:\s+[^)]*)?\)").unwrap();
+    let secret_re = Regex::new(r"(ghp_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|sk-proj-[A-Za-z0-9_-]{30,})").unwrap();
+
+    let mut top_docs_md_count = 0usize;
+    let mut has_docs_readme = false;
+
+    for rel in &tracked {
+        if rel == "docs/README.md" {
+            has_docs_readme = true;
+        } else if let Some(rest) = rel.strip_prefix("docs/") {
+            if !rest.contains('/') && rest.ends_with(".md") {
+                top_docs_md_count += 1;
+            }
+        }
+
+        let fp = repo_dir.join(rel);
+        if !fp.is_file() {
+            continue;
+        }
+
+        if rel.ends_with(".md") {
+            if let Ok(raw) = fs::read_to_string(&fp) {
+                let active = strip_fenced_code_blocks(&raw);
+                for cap in md_link_re.captures_iter(&active) {
+                    let target_raw = cap.get(1).map(|m| m.as_str()).unwrap_or("");
+                    let target_clean = target_raw.trim_matches(|c| c == '<' || c == '>');
+                    if target_clean.starts_with("file://") {
+                        findings.push(json!({
+                            "rule": "DOC-FILE-URI",
+                            "file": rel,
+                            "target": target_clean,
+                            "message": "Tracked Markdown link uses machine-local file:// URI"
+                        }));
+                        continue;
+                    }
+                    if target_clean.is_empty()
+                        || target_clean.starts_with('#')
+                        || target_clean.contains("://")
+                        || target_clean.starts_with("mailto:")
+                        || target_clean.starts_with("data:")
+                    {
+                        continue;
+                    }
+                    let path_part = target_clean.split('#').next().unwrap_or("").split('?').next().unwrap_or("");
+                    if path_part.is_empty() {
+                        continue;
+                    }
+                    let base = fp.parent().unwrap_or(repo_dir);
+                    let resolved = if let Some(stripped) = path_part.strip_prefix('/') {
+                        repo_dir.join(stripped)
+                    } else {
+                        base.join(path_part)
+                    };
+                    if !resolved.exists() {
+                        findings.push(json!({
+                            "rule": "DOC-BROKEN-LINK",
+                            "file": rel,
+                            "target": path_part,
+                            "message": "Broken relative Markdown link in tracked documentation"
+                        }));
+                    }
+                }
+            }
+        }
+
+        if (rel == "package.json" || rel == "opl-package.json") && fp.metadata().map(|m| m.len()).unwrap_or(0) < 2_000_000 {
+            if let Ok(raw) = fs::read_to_string(&fp) {
+                if let Err(e) = serde_json::from_str::<Value>(&raw) {
+                    findings.push(json!({
+                        "rule": "MANIFEST-INVALID-JSON",
+                        "file": rel,
+                        "message": format!("Invalid JSON manifest: {e}")
+                    }));
+                }
+            }
+        }
+
+        if check_public && !is_test_file_path(rel) && fp.metadata().map(|m| m.len()).unwrap_or(0) < 1_000_000 {
+            if let Ok(raw) = fs::read_to_string(&fp) {
+                if secret_re.is_match(&raw) {
+                    findings.push(json!({
+                        "rule": "SEC-PUBLIC-TOKEN",
+                        "file": rel,
+                        "message": "Potential credential token pattern detected in public tracked file"
+                    }));
+                }
+            }
+        }
+    }
+
+    if top_docs_md_count >= 3 && !has_docs_readme {
+        findings.push(json!({
+            "rule": "DOC-MISSING-INDEX",
+            "file": "docs/README.md",
+            "message": format!("docs/ has {top_docs_md_count} top-level Markdown files without docs/README.md lifecycle index")
+        }));
+    }
+
+    json!({
+        "schema": "opl_repo_hygiene.v1",
+        "ok": findings.is_empty(),
+        "tracked_files": tracked.len(),
+        "findings_count": findings.len(),
+        "findings": findings,
+    })
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
-        eprintln!("Usage: opl-code-audit <audit-diff|scan-standard> ...");
+        eprintln!("Usage: opl-code-audit <audit-diff|scan-standard|audit-hygiene> ...");
         process::exit(2);
     }
 
@@ -1516,6 +1657,37 @@ fn main() {
             println!("{}", serde_json::to_string_pretty(&report).unwrap());
             let count = report["summary"]["findings_count"].as_u64().unwrap_or(0);
             if fail_on_findings && count > 0 {
+                process::exit(1);
+            }
+        }
+        "audit-hygiene" => {
+            let mut repo_dir = ".".to_string();
+            let mut check_public = false;
+            let mut fail_on_findings = false;
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--repo-dir" if i + 1 < args.len() => {
+                        repo_dir = args[i + 1].clone();
+                        i += 2;
+                    }
+                    "--public" => {
+                        check_public = true;
+                        i += 1;
+                    }
+                    "--fail-on-findings" => {
+                        fail_on_findings = true;
+                        i += 1;
+                    }
+                    other => {
+                        eprintln!("unknown argument: {other}");
+                        process::exit(2);
+                    }
+                }
+            }
+            let report = audit_repo_hygiene(Path::new(&repo_dir), check_public);
+            println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            if fail_on_findings && !report["ok"].as_bool().unwrap_or(false) {
                 process::exit(1);
             }
         }
@@ -1599,5 +1771,20 @@ diff --git a/src/db.py b/src/db.py
         let rep = audit_code_review_diff(diff);
         assert_eq!(rep["ok"], false);
         assert!(rep["summary"]["by_rule"]["SE-R3"].as_u64().unwrap() >= 1);
+    }
+
+    #[test]
+    fn test_audit_repo_hygiene_detects_file_uri_and_broken_link() {
+        let tmp = env::temp_dir().join(format!("opl-hygiene-test-{}", process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("docs")).unwrap();
+        process::Command::new("git").args(["init", "-q"]).current_dir(&tmp).status().unwrap();
+        fs::write(tmp.join("README.md"), "See [bad](file:///tmp/x.md) and [missing](docs/nope.md)\n").unwrap();
+        fs::write(tmp.join("package.json"), "{\"name\":\"demo\",\"version\":\"1.0.0\"}\n").unwrap();
+        process::Command::new("git").args(["add", "-A"]).current_dir(&tmp).status().unwrap();
+        let rep = audit_repo_hygiene(&tmp, true);
+        let _ = fs::remove_dir_all(&tmp);
+        assert_eq!(rep["ok"], false);
+        assert_eq!(rep["findings_count"], 2);
     }
 }
