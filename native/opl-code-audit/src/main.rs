@@ -331,6 +331,240 @@ fn is_test_file_path(rel_path: &str) -> bool {
         || name.ends_with("Tests.swift")
 }
 
+fn is_vendored_path(rel_path: &str) -> bool {
+    let norm = rel_path.replace('\\', "/");
+    let norm = norm.trim_start_matches("./");
+    [
+        "vendor/",
+        "third_party/",
+        "node_modules/",
+        "repos/",
+        "packaged-runtimes/",
+        ".local/",
+    ]
+    .iter()
+    .any(|prefix| norm.starts_with(prefix) || norm.contains(&format!("/{prefix}")))
+}
+
+fn is_milestone_test_filename(rel_path: &str) -> bool {
+    static MILESTONE_RE: OnceLock<Regex> = OnceLock::new();
+    let re = MILESTONE_RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)(?:^|[_.-])(?:phase[-_]?\d+|wave[-_]?\d+|gate[-_]?\d+|m?wp[-_]?\d+|sprint[-_]?\d+|milestone[-_]?\d+|pr[-_]?\d{2,}|issue[-_]?\d+|ticket[-_]?\d+|v0\d{2,}|w\d+(?:[-_.]|$))(?:[_.-]|$)",
+        )
+        .unwrap()
+    });
+    let base = Path::new(rel_path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    re.is_match(base)
+}
+
+fn is_workflow_file_path(rel_path: &str) -> bool {
+    let norm = rel_path.replace('\\', "/");
+    let norm = norm.trim_start_matches("./");
+    if let Some(rest) = norm.strip_prefix(".github/workflows/") {
+        !rest.contains('/') && (rest.ends_with(".yml") || rest.ends_with(".yaml"))
+    } else {
+        false
+    }
+}
+
+fn strip_yaml_comment(line: &str) -> String {
+    let mut in_single = false;
+    let mut in_double = false;
+    for (idx, ch) in line.char_indices() {
+        if ch == '\'' && !in_double {
+            in_single = !in_single;
+        } else if ch == '"' && !in_single {
+            in_double = !in_double;
+        } else if ch == '#' && !in_single && !in_double {
+            return line[..idx].to_string();
+        }
+    }
+    line.to_string()
+}
+
+struct WorkflowConcurrencyEval {
+    has_push: bool,
+    has_pr: bool,
+    has_release: bool,
+    push_filtered: bool,
+    push_targets_default: bool,
+    has_top_concurrency: bool,
+    top_uncond_cancel_true: bool,
+}
+
+fn evaluate_workflow_concurrency_and_triggers(raw_yaml: &str) -> WorkflowConcurrencyEval {
+    static TOP_CONC_RE: OnceLock<Regex> = OnceLock::new();
+    static TOP_ON_RE: OnceLock<Regex> = OnceLock::new();
+    static CANCEL_TRUE_RE: OnceLock<Regex> = OnceLock::new();
+    static WORD_PUSH_RE: OnceLock<Regex> = OnceLock::new();
+    static WORD_REL_RE: OnceLock<Regex> = OnceLock::new();
+    static DEFAULT_BR_RE: OnceLock<Regex> = OnceLock::new();
+    static DEFAULT_ONLY_RE: OnceLock<Regex> = OnceLock::new();
+
+    let top_conc_re = TOP_CONC_RE.get_or_init(|| Regex::new(r"^concurrency\s*:").unwrap());
+    let top_on_re = TOP_ON_RE.get_or_init(|| Regex::new(r#"^(?:'on'|"on"|on)\s*:"#).unwrap());
+    let cancel_true_re =
+        CANCEL_TRUE_RE.get_or_init(|| Regex::new(r"(?i)^cancel-in-progress\s*:\s*true\s*$").unwrap());
+    let word_push_re = WORD_PUSH_RE.get_or_init(|| Regex::new(r"\bpush\b").unwrap());
+    let word_rel_re = WORD_REL_RE.get_or_init(|| Regex::new(r"\brelease\b").unwrap());
+    let default_br_re = DEFAULT_BR_RE.get_or_init(|| Regex::new(r"\b(?:main|master)\b|\*").unwrap());
+    let default_only_re = DEFAULT_ONLY_RE.get_or_init(|| Regex::new(r"\b(?:main|master)\b").unwrap());
+
+    let mut has_top_concurrency = false;
+    let mut top_uncond_cancel_true = false;
+    let mut has_pr = false;
+    let mut has_push = false;
+    let mut has_release = false;
+    let mut push_filtered = false;
+    let mut push_has_branches = false;
+    let mut push_has_tags = false;
+    let mut push_mentions_default = false;
+    let mut push_ignores_default = false;
+
+    let mut in_top_conc = false;
+    let mut conc_ind = 0usize;
+    let mut in_on = false;
+    let mut on_ind = 0usize;
+    let mut in_push = false;
+    let mut push_ind = 0usize;
+    let mut in_branches = false;
+    let mut in_branches_ignore = false;
+    let mut br_ind = 0usize;
+
+    for raw_ln in raw_yaml.lines() {
+        let ln_clean = strip_yaml_comment(raw_ln);
+        let ln = ln_clean.trim_end();
+        let st = ln.trim();
+        if st.is_empty() {
+            continue;
+        }
+        let ind = ln.len() - ln.trim_start_matches(' ').len();
+
+        if top_conc_re.is_match(ln) {
+            has_top_concurrency = true;
+            in_top_conc = true;
+            conc_ind = ind;
+            continue;
+        }
+        if in_top_conc {
+            if ind <= conc_ind {
+                in_top_conc = false;
+            } else if cancel_true_re.is_match(st) {
+                top_uncond_cancel_true = true;
+            }
+        }
+
+        if top_on_re.is_match(ln) {
+            in_on = true;
+            on_ind = ind;
+            let inline = ln.split_once(':').map(|(_, r)| r.trim()).unwrap_or("");
+            if inline.contains("pull_request") {
+                has_pr = true;
+            }
+            if word_push_re.is_match(inline) {
+                has_push = true;
+            }
+            if word_rel_re.is_match(inline) {
+                has_release = true;
+            }
+            continue;
+        }
+
+        if in_on {
+            if ind <= on_ind {
+                in_on = false;
+                in_push = false;
+                in_branches = false;
+                in_branches_ignore = false;
+            } else if st.starts_with("pull_request:")
+                || st == "pull_request"
+                || st.starts_with("pull_request_target:")
+                || st == "pull_request_target"
+            {
+                has_pr = true;
+                in_push = false;
+            } else if st.starts_with("release:") || st == "release" {
+                has_release = true;
+                in_push = false;
+            } else if let Some(after_push) = st.strip_prefix("push:") {
+                has_push = true;
+                in_push = true;
+                push_ind = ind;
+                in_branches = false;
+                in_branches_ignore = false;
+                let aft = after_push.trim();
+                if !aft.is_empty() {
+                    push_filtered = true;
+                    if default_only_re.is_match(aft) {
+                        push_mentions_default = true;
+                    }
+                }
+            } else if in_push {
+                if ind <= push_ind {
+                    in_push = false;
+                    in_branches = false;
+                    in_branches_ignore = false;
+                } else if let Some(aft) = st.strip_prefix("branches:") {
+                    push_filtered = true;
+                    push_has_branches = true;
+                    in_branches = true;
+                    in_branches_ignore = false;
+                    br_ind = ind;
+                    if default_br_re.is_match(aft) {
+                        push_mentions_default = true;
+                    }
+                } else if let Some(aft) = st.strip_prefix("branches-ignore:") {
+                    push_filtered = true;
+                    in_branches = false;
+                    in_branches_ignore = true;
+                    br_ind = ind;
+                    if default_only_re.is_match(aft) {
+                        push_ignores_default = true;
+                    }
+                } else if st.starts_with("tags:") {
+                    push_filtered = true;
+                    push_has_tags = true;
+                    in_branches = false;
+                    in_branches_ignore = false;
+                } else if st.starts_with("tags-ignore:")
+                    || st.starts_with("paths:")
+                    || st.starts_with("paths-ignore:")
+                {
+                    push_filtered = true;
+                    in_branches = false;
+                    in_branches_ignore = false;
+                } else if in_branches && ind > br_ind {
+                    if default_br_re.is_match(st) {
+                        push_mentions_default = true;
+                    }
+                } else if in_branches_ignore && ind > br_ind && default_only_re.is_match(st) {
+                    push_ignores_default = true;
+                }
+            } else if ind <= on_ind + 2 {
+                in_push = false;
+            }
+        }
+    }
+
+    let push_targets_default = has_push
+        && !push_ignores_default
+        && (push_mentions_default || (!push_has_branches && !push_has_tags));
+
+    WorkflowConcurrencyEval {
+        has_push,
+        has_pr,
+        has_release,
+        push_filtered,
+        push_targets_default,
+        has_top_concurrency,
+        top_uncond_cancel_true,
+    }
+}
+
 fn is_code_suffix(ext: &str) -> bool {
     matches!(
         ext,
@@ -541,10 +775,142 @@ pub fn audit_code_review_diff(diff_text: &str) -> Value {
             .unwrap_or_default();
 
         if is_test_file_path(&path) {
+            if !is_vendored_path(&path) && is_milestone_test_filename(&path) {
+                let first_ln = fentry
+                    .hunks
+                    .first()
+                    .and_then(|h| h.first())
+                    .map(|(ln, _)| *ln)
+                    .unwrap_or(1);
+                add_finding(
+                    "TEST-R2",
+                    "warning",
+                    &path,
+                    first_ln,
+                    &path,
+                    "Test filename uses an ephemeral milestone/wave/phase/ticket identifier instead of enduring domain contract naming (TEST-R2).",
+                );
+            }
             test_files_changed.push(path);
             for hunk in &fentry.hunks {
                 for (_, txt) in hunk {
                     test_added_chunks.push(txt.clone());
+                }
+            }
+            continue;
+        }
+
+        if path == "pyproject.toml" || path.ends_with("/pyproject.toml") {
+            static EMPTY_NR_RE: OnceLock<Regex> = OnceLock::new();
+            let empty_nr = EMPTY_NR_RE.get_or_init(|| {
+                Regex::new(r#"(?i)^\s*norecursedirs\s*=\s*(?:\[\s*\]|""|'')\s*(?:#.*)?$"#).unwrap()
+            });
+            let mut added_pytest_header: Option<(usize, String)> = None;
+            let mut mentions_norecurse = false;
+            let mut flagged_empty = false;
+            for hunk in &fentry.hunks {
+                for (ln, txt) in hunk {
+                    let st = txt.trim();
+                    if st.starts_with('#') || st.is_empty() {
+                        continue;
+                    }
+                    if st.contains("norecursedirs") {
+                        mentions_norecurse = true;
+                        if empty_nr.is_match(txt) {
+                            flagged_empty = true;
+                            add_finding(
+                                "TEST-R1",
+                                "error",
+                                &path,
+                                *ln,
+                                txt,
+                                "Pytest norecursedirs cannot be empty; exclude shadow/worktree directories (.local, .worktrees, repos, .venv*) (TEST-R1).",
+                            );
+                        }
+                    }
+                    if st.starts_with("[tool.pytest.ini_options]") && added_pytest_header.is_none()
+                    {
+                        added_pytest_header = Some((*ln, txt.clone()));
+                    }
+                }
+            }
+            if !flagged_empty && !mentions_norecurse {
+                if let Some((h_ln, h_txt)) = added_pytest_header {
+                    add_finding(
+                        "TEST-R1",
+                        "warning",
+                        &path,
+                        h_ln,
+                        &h_txt,
+                        "New [tool.pytest.ini_options] section lacks norecursedirs guard against shadow/worktree test traversal (TEST-R1).",
+                    );
+                }
+            }
+            continue;
+        }
+
+        if is_workflow_file_path(&path) {
+            static CANCEL_TRUE_RE: OnceLock<Regex> = OnceLock::new();
+            static TOP_ON_RE: OnceLock<Regex> = OnceLock::new();
+            let cancel_true_re = CANCEL_TRUE_RE
+                .get_or_init(|| Regex::new(r"(?i)^\s*cancel-in-progress\s*:\s*true\s*$").unwrap());
+            let top_on_re =
+                TOP_ON_RE.get_or_init(|| Regex::new(r#"^(?:'on'|"on"|on)\s*:"#).unwrap());
+
+            let mut added_wf_lines: Vec<(usize, String)> = Vec::new();
+            for hunk in &fentry.hunks {
+                for (ln, txt) in hunk {
+                    added_wf_lines.push((*ln, txt.clone()));
+                }
+            }
+            let raw_added = added_wf_lines
+                .iter()
+                .map(|(_, t)| t.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let wf_eval = evaluate_workflow_concurrency_and_triggers(&raw_added);
+            let pr_only_context =
+                wf_eval.has_pr && !wf_eval.has_push && !wf_eval.has_release && !raw_added.contains("push");
+
+            for (ln, txt) in &added_wf_lines {
+                let clean = strip_yaml_comment(txt);
+                if cancel_true_re.is_match(clean.trim_end()) && !pr_only_context {
+                    add_finding(
+                        "CI-R1",
+                        "error",
+                        &path,
+                        *ln,
+                        txt,
+                        "Workflow sets unconditional 'cancel-in-progress: true'; protect default-branch runs via '${{ github.ref != 'refs/heads/main' }}' or '${{ github.event_name == 'pull_request' }}' (CI-R1).",
+                    );
+                }
+            }
+            if let Some((on_ln, on_txt)) = added_wf_lines
+                .iter()
+                .find(|(_, t)| top_on_re.is_match(strip_yaml_comment(t).trim_end()))
+            {
+                if (wf_eval.has_push || wf_eval.has_pr)
+                    && !wf_eval.has_top_concurrency
+                    && !raw_added.contains("concurrency:")
+                {
+                    add_finding(
+                        "CI-R1",
+                        "warning",
+                        &path,
+                        *on_ln,
+                        on_txt,
+                        "Push/pull_request workflow lacks a top-level concurrency group (CI-R1).",
+                    );
+                }
+                if wf_eval.has_push && wf_eval.has_pr && !wf_eval.push_filtered {
+                    add_finding(
+                        "CI-R1",
+                        "warning",
+                        &path,
+                        *on_ln,
+                        on_txt,
+                        "Unfiltered push alongside pull_request triggers duplicate CI runs on open PR branches (CI-R1).",
+                    );
                 }
             }
             continue;
@@ -563,7 +929,7 @@ pub fn audit_code_review_diff(diff_text: &str) -> Value {
             let prod_hunk: Vec<(usize, String)> = if suffix == ".rs" {
                 let mut kept = Vec::with_capacity(hunk.len());
                 for (ln, txt) in hunk {
-                    if !in_rust_cfg_test && txt.trim().starts_with("#[cfg(test)]") {
+                    if !in_rust_cfg_test && (txt.trim().starts_with("#[cfg(test)]") || txt.trim() == "#[test]") {
                         in_rust_cfg_test = true;
                         let tag = format!("{path}#cfg(test)");
                         if !test_files_changed.contains(&tag) {
@@ -961,6 +1327,7 @@ pub fn audit_code_review_diff(diff_text: &str) -> Value {
 
     let mut by_rule: BTreeMap<String, usize> = [
         "SM-R1", "SM-R2", "SM-R3", "SM-R4", "SE-R1", "SE-R2", "SE-R3", "SE-R4", "SE-R5",
+        "TEST-R1", "TEST-R2", "CI-R1",
     ]
     .iter()
     .map(|k| (k.to_string(), 0usize))
@@ -1510,12 +1877,21 @@ pub fn audit_repo_hygiene(repo_dir: &Path, check_public: bool) -> Value {
             .collect(),
         _ => Vec::new(),
     };
+    let tracked_set: HashSet<&str> = tracked.iter().map(|s| s.as_str()).collect();
 
     let md_link_re = Regex::new(r"\]\(([^)\s]+)(?:\s+[^)]*)?\)").unwrap();
-    let secret_re = Regex::new(r"(ghp_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|sk-proj-[A-Za-z0-9_-]{30,})").unwrap();
+    let secret_re = Regex::new(
+        r"(ghp_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|sk-proj-[A-Za-z0-9_-]{30,})",
+    )
+    .unwrap();
+    let empty_norecurse_re =
+        Regex::new(r#"(?m)^\s*norecursedirs\s*=\s*(?:\[\s*\]|""|'')\s*(?:#.*)?$"#).unwrap();
 
     let mut top_docs_md_count = 0usize;
     let mut has_docs_readme = false;
+    let mut has_py_tests = false;
+    let mut has_conftest = false;
+    let mut wf_mentions_pytest = false;
 
     for rel in &tracked {
         if rel == "docs/README.md" {
@@ -1529,6 +1905,61 @@ pub fn audit_repo_hygiene(repo_dir: &Path, check_public: bool) -> Value {
         let fp = repo_dir.join(rel);
         if !fp.is_file() {
             continue;
+        }
+
+        if !is_vendored_path(rel) {
+            let base_name = Path::new(rel)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("");
+            let lower_base = base_name.to_ascii_lowercase();
+            if base_name == "conftest.py" {
+                has_conftest = true;
+            }
+            if rel.ends_with(".py")
+                && (lower_base.starts_with("test_") || lower_base.ends_with("_test.py"))
+            {
+                has_py_tests = true;
+            }
+            if is_test_file_path(rel) && is_milestone_test_filename(rel) {
+                findings.push(json!({
+                    "rule": "TEST-MILESTONE-NAMING",
+                    "file": rel,
+                    "message": "Test filename uses ephemeral milestone/wave/phase/ticket identifier instead of enduring domain contract naming"
+                }));
+            }
+        }
+
+        if is_workflow_file_path(rel) {
+            if let Ok(raw_wf) = fs::read_to_string(&fp) {
+                if raw_wf.to_ascii_lowercase().contains("pytest") {
+                    wf_mentions_pytest = true;
+                }
+                let wf_eval = evaluate_workflow_concurrency_and_triggers(&raw_wf);
+                if (wf_eval.has_push || wf_eval.has_pr) && !wf_eval.has_top_concurrency {
+                    findings.push(json!({
+                        "rule": "CI-MISSING-CONCURRENCY",
+                        "file": rel,
+                        "message": "Push/pull_request workflow lacks top-level concurrency group"
+                    }));
+                }
+                if wf_eval.has_push && wf_eval.has_pr && !wf_eval.push_filtered {
+                    findings.push(json!({
+                        "rule": "CI-DUPLICATE-PUSH-PR",
+                        "file": rel,
+                        "message": "Unfiltered push alongside pull_request triggers duplicate CI runs on open PR branches"
+                    }));
+                }
+                if (wf_eval.push_targets_default || wf_eval.has_release)
+                    && wf_eval.top_uncond_cancel_true
+                {
+                    findings.push(json!({
+                        "rule": "CI-UNPROTECTED-MAIN-CANCEL",
+                        "file": rel,
+                        "message": "Workflow sets unconditional 'cancel-in-progress: true' on default-branch/release runs; protect main with '${{ github.ref != 'refs/heads/main' }}' or '${{ github.event_name == 'pull_request' }}'"
+                    }));
+                }
+            }
         }
 
         if rel.ends_with(".md") {
@@ -1554,7 +1985,13 @@ pub fn audit_repo_hygiene(repo_dir: &Path, check_public: bool) -> Value {
                     {
                         continue;
                     }
-                    let path_part = target_clean.split('#').next().unwrap_or("").split('?').next().unwrap_or("");
+                    let path_part = target_clean
+                        .split('#')
+                        .next()
+                        .unwrap_or("")
+                        .split('?')
+                        .next()
+                        .unwrap_or("");
                     if path_part.is_empty() {
                         continue;
                     }
@@ -1576,7 +2013,9 @@ pub fn audit_repo_hygiene(repo_dir: &Path, check_public: bool) -> Value {
             }
         }
 
-        if (rel == "package.json" || rel == "opl-package.json") && fp.metadata().map(|m| m.len()).unwrap_or(0) < 2_000_000 {
+        if (rel == "package.json" || rel == "opl-package.json")
+            && fp.metadata().map(|m| m.len()).unwrap_or(0) < 2_000_000
+        {
             if let Ok(raw) = fs::read_to_string(&fp) {
                 if let Err(e) = serde_json::from_str::<Value>(&raw) {
                     findings.push(json!({
@@ -1588,7 +2027,10 @@ pub fn audit_repo_hygiene(repo_dir: &Path, check_public: bool) -> Value {
             }
         }
 
-        if check_public && !is_test_file_path(rel) && fp.metadata().map(|m| m.len()).unwrap_or(0) < 1_000_000 {
+        if check_public
+            && !is_test_file_path(rel)
+            && fp.metadata().map(|m| m.len()).unwrap_or(0) < 1_000_000
+        {
             if let Ok(raw) = fs::read_to_string(&fp) {
                 if secret_re.is_match(&raw) {
                     findings.push(json!({
@@ -1607,6 +2049,35 @@ pub fn audit_repo_hygiene(repo_dir: &Path, check_public: bool) -> Value {
             "file": "docs/README.md",
             "message": format!("docs/ has {top_docs_md_count} top-level Markdown files without docs/README.md lifecycle index")
         }));
+    }
+
+    if tracked_set.contains("pyproject.toml") && has_py_tests {
+        let pp_path = repo_dir.join("pyproject.toml");
+        if let Ok(pp_raw) = fs::read_to_string(&pp_path) {
+            let uses_pytest = pp_raw.to_ascii_lowercase().contains("pytest")
+                || has_conftest
+                || wf_mentions_pytest;
+            if uses_pytest {
+                let has_norecurse = ["pyproject.toml", "pytest.ini", "setup.cfg", "tox.ini"]
+                    .iter()
+                    .any(|cfg_name| {
+                        tracked_set.contains(cfg_name)
+                            && fs::read_to_string(repo_dir.join(cfg_name))
+                                .ok()
+                                .map(|ct| {
+                                    ct.contains("norecursedirs") && !empty_norecurse_re.is_match(&ct)
+                                })
+                                .unwrap_or(false)
+                    });
+                if !has_norecurse {
+                    findings.push(json!({
+                        "rule": "TEST-PYTEST-NORECURSEDIRS",
+                        "file": "pyproject.toml",
+                        "message": "Pytest repository lacks non-empty [tool.pytest.ini_options] norecursedirs guard against shadow/worktree traversal"
+                    }));
+                }
+            }
+        }
     }
 
     json!({
@@ -1786,5 +2257,149 @@ diff --git a/src/db.py b/src/db.py
         let _ = fs::remove_dir_all(&tmp);
         assert_eq!(rep["ok"], false);
         assert_eq!(rep["findings_count"], 2);
+    }
+
+    #[test]
+    fn test_audit_repo_hygiene_enforces_norecursedirs_concurrency_and_semantic_test_names() {
+        let tmp = env::temp_dir().join(format!("opl-hygiene-testgates-{}", process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join(".github/workflows")).unwrap();
+        fs::create_dir_all(tmp.join("tests")).unwrap();
+        fs::create_dir_all(tmp.join("repos/vendor_pkg/tests")).unwrap();
+        process::Command::new("git").args(["init", "-q"]).current_dir(&tmp).status().unwrap();
+
+        fs::write(
+            tmp.join("pyproject.toml"),
+            "[project]\nname = \"demo\"\nversion = \"0.1.0\"\n[project.optional-dependencies]\ndev = [\"pytest>=8.0\"]\n",
+        )
+        .unwrap();
+        fs::write(tmp.join("tests/test_v4_wp2_sync.py"), "def test_ok():\n    assert True\n").unwrap();
+        fs::write(tmp.join("tests/test_sm_r4_and_ipv4.py"), "def test_domain():\n    assert True\n").unwrap();
+        fs::write(tmp.join("repos/vendor_pkg/tests/test_phase1.py"), "def test_vendor():\n    pass\n").unwrap();
+        fs::write(
+            tmp.join(".github/workflows/ci.yml"),
+            "name: CI\non:\n  push:\n  pull_request:\nconcurrency:\n  group: ci-${{ github.ref }}\n  cancel-in-progress: true\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: pytest -q\n",
+        )
+        .unwrap();
+        process::Command::new("git").args(["add", "-A"]).current_dir(&tmp).status().unwrap();
+
+        let bad_rep = audit_repo_hygiene(&tmp, false);
+        assert_eq!(bad_rep["ok"], false, "Expected hygiene failures: {bad_rep}");
+        let rules_hit: BTreeSet<String> = bad_rep["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|f| f["rule"].as_str().map(|s| s.to_string()))
+            .collect();
+        assert!(rules_hit.contains("TEST-PYTEST-NORECURSEDIRS"), "{bad_rep}");
+        assert!(rules_hit.contains("TEST-MILESTONE-NAMING"), "{bad_rep}");
+        assert!(rules_hit.contains("CI-DUPLICATE-PUSH-PR"), "{bad_rep}");
+        assert!(rules_hit.contains("CI-UNPROTECTED-MAIN-CANCEL"), "{bad_rep}");
+        // Vendored test file and legitimate sm_r4/ipv4 domain file must not be flagged
+        let milestone_files: Vec<&str> = bad_rep["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| f["rule"] == "TEST-MILESTONE-NAMING")
+            .filter_map(|f| f["file"].as_str())
+            .collect();
+        assert_eq!(milestone_files, vec!["tests/test_v4_wp2_sync.py"]);
+
+        // Fix all violations and add a reusable workflow_call workflow (must pass with 0 findings)
+        fs::remove_file(tmp.join("tests/test_v4_wp2_sync.py")).unwrap();
+        fs::write(tmp.join("tests/test_state_hub_sync.py"), "def test_ok():\n    assert True\n").unwrap();
+        fs::write(
+            tmp.join("pyproject.toml"),
+            "[project]\nname = \"demo\"\nversion = \"0.1.0\"\n[tool.pytest.ini_options]\nnorecursedirs = [\".*\", \"repos\", \".worktrees\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.join(".github/workflows/ci.yml"),
+            "name: CI\non:\n  push:\n    branches: [main]\n  pull_request:\nconcurrency:\n  group: ci-${{ github.event.pull_request.number || github.ref }}\n  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: pytest -q\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.join(".github/workflows/reusable.yml"),
+            "name: Reusable\non:\n  workflow_call:\njobs:\n  call:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n",
+        )
+        .unwrap();
+        process::Command::new("git").args(["add", "-A"]).current_dir(&tmp).status().unwrap();
+
+        let clean_rep = audit_repo_hygiene(&tmp, false);
+        let _ = fs::remove_dir_all(&tmp);
+        assert_eq!(clean_rep["ok"], true, "Expected 0 findings: {clean_rep}");
+    }
+
+    #[test]
+    fn test_audit_diff_enforces_test_r1_test_r2_and_ci_r1() {
+        let bad_diff = "\
+diff --git a/pyproject.toml b/pyproject.toml
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -1,2 +1,5 @@
+ [project]
+ name = \"demo\"
++[tool.pytest.ini_options]
++testpaths = [\"tests\"]
+diff --git a/tests/wave2-gate1-auth.test.mjs b/tests/wave2-gate1-auth.test.mjs
+new file mode 100644
+--- /dev/null
++++ b/tests/wave2-gate1-auth.test.mjs
+@@ -0,0 +1,2 @@
++import test from 'node:test';
++test('ok', () => {});
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+new file mode 100644
+--- /dev/null
++++ b/.github/workflows/ci.yml
+@@ -0,0 +1,9 @@
++name: CI
++on:
++  push:
++    branches: [main]
++  pull_request:
++concurrency:
++  group: ci-${{ github.ref }}
++  cancel-in-progress: true
+";
+        let rep = audit_code_review_diff(bad_diff);
+        assert_eq!(rep["ok"], false, "{rep}");
+        assert_eq!(rep["summary"]["by_rule"]["TEST-R1"].as_u64().unwrap(), 1);
+        assert_eq!(rep["summary"]["by_rule"]["TEST-R2"].as_u64().unwrap(), 1);
+        assert!(rep["summary"]["by_rule"]["CI-R1"].as_u64().unwrap() >= 1);
+
+        let clean_diff = "\
+diff --git a/pyproject.toml b/pyproject.toml
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -1,2 +1,6 @@
+ [project]
+ name = \"demo\"
++[tool.pytest.ini_options]
++testpaths = [\"tests\"]
++norecursedirs = [\".*\", \".local\", \".worktrees\"]
+diff --git a/tests/auth-session-contract.test.mjs b/tests/auth-session-contract.test.mjs
+new file mode 100644
+--- /dev/null
++++ b/tests/auth-session-contract.test.mjs
+@@ -0,0 +1,2 @@
++import test from 'node:test';
++test('ok', () => {});
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+new file mode 100644
+--- /dev/null
++++ b/.github/workflows/ci.yml
+@@ -0,0 +1,9 @@
++name: CI
++on:
++  push:
++    branches: [main]
++  pull_request:
++concurrency:
++  group: ci-${{ github.event.pull_request.number || github.ref }}
++  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+";
+        let clean_rep = audit_code_review_diff(clean_diff);
+        assert_eq!(clean_rep["ok"], true, "Unexpected diff findings: {clean_rep}");
     }
 }

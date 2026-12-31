@@ -812,6 +812,90 @@ class RepoStewardTests(unittest.TestCase):
                 rc = rs.main(["audit-ci", "--repo-dir", str(root / "bad-repo"), "--fail-on-findings"])
             self.assertEqual(rc, 1)
 
+    def test_test_and_ci_anti_regression_gates_parity_across_rust_and_python(self) -> None:
+        import subprocess
+
+        bad_diff = "\n".join(
+            [
+                "diff --git a/pyproject.toml b/pyproject.toml",
+                "--- a/pyproject.toml",
+                "+++ b/pyproject.toml",
+                "@@ -1,2 +1,4 @@",
+                " [project]",
+                ' name = "demo"',
+                "+[tool.pytest.ini_options]",
+                '+testpaths = ["tests"]',
+                "diff --git a/tests/test_phase3_cutover.py b/tests/test_phase3_cutover.py",
+                "new file mode 100644",
+                "--- /dev/null",
+                "+++ b/tests/test_phase3_cutover.py",
+                "@@ -0,0 +1,2 @@",
+                "+def test_ok():",
+                "+    assert True",
+                "diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml",
+                "new file mode 100644",
+                "--- /dev/null",
+                "+++ b/.github/workflows/ci.yml",
+                "@@ -0,0 +1,9 @@",
+                "+name: CI",
+                "+on:",
+                "+  push:",
+                "+    branches: [main]",
+                "+  pull_request:",
+                "+concurrency:",
+                "+  group: ci-${{ github.ref }}",
+                "+  cancel-in-progress: true",
+            ]
+        )
+        py_res = rs._python_audit_code_review_diff(bad_diff)
+        self.assertFalse(py_res["ok"])
+        self.assertEqual(py_res["summary"]["by_rule"]["TEST-R1"], 1)
+        self.assertEqual(py_res["summary"]["by_rule"]["TEST-R2"], 1)
+        self.assertGreaterEqual(py_res["summary"]["by_rule"]["CI-R1"], 1)
+
+        if rs._resolve_native_code_audit_bin() is not None:
+            native_res = rs.audit_code_review_diff(bad_diff)
+            self.assertFalse(native_res["ok"])
+            self.assertEqual(native_res["summary"]["by_rule"]["TEST-R1"], 1)
+            self.assertEqual(native_res["summary"]["by_rule"]["TEST-R2"], 1)
+            self.assertGreaterEqual(native_res["summary"]["by_rule"]["CI-R1"], 1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_dir = Path(tmp) / "sample-py"
+            (repo_dir / ".github" / "workflows").mkdir(parents=True)
+            (repo_dir / "tests").mkdir(parents=True)
+            subprocess.run(["git", "init", "-q"], cwd=str(repo_dir), check=True)
+            (repo_dir / "pyproject.toml").write_text(
+                '[project]\nname = "demo"\nversion = "0.1.0"\n[project.optional-dependencies]\ndev = ["pytest>=8.0"]\n',
+                encoding="utf-8",
+            )
+            (repo_dir / "tests" / "test_mwp4_sync.py").write_text("def test_x():\n    assert True\n", encoding="utf-8")
+            (repo_dir / ".github" / "workflows" / "ci.yml").write_text(
+                "name: CI\non:\n  push:\n    branches: [main]\n  pull_request:\npermissions:\n  contents: read\nconcurrency:\n  group: ci-${{ github.ref }}\n  cancel-in-progress: true\njobs:\n  test:\n    runs-on: ubuntu-slim\n    timeout-minutes: 10\n    steps:\n      - run: pytest -q\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "add", "-A"], cwd=str(repo_dir), check=True)
+
+            ci_rep = rs.audit_ci_workflows([repo_dir])
+            self.assertEqual(ci_rep["summary"]["by_rule"].get("unprotected_main_concurrency"), 1)
+
+            py_hyg = rs._python_audit_repo_hygiene(repo_dir, check_public=False)
+            self.assertFalse(py_hyg["ok"])
+            py_rules = {f["rule"] for f in py_hyg["findings"]}
+            self.assertIn("TEST-PYTEST-NORECURSEDIRS", py_rules)
+            self.assertIn("TEST-MILESTONE-NAMING", py_rules)
+            self.assertIn("CI-UNPROTECTED-MAIN-CANCEL", py_rules)
+
+            if rs._resolve_native_code_audit_bin() is not None:
+                nat_hyg = rs.audit_repo_hygiene(repo_dir, check_public=False)
+                self.assertFalse(nat_hyg["ok"])
+                self.assertEqual({f["rule"] for f in nat_hyg["findings"]}, py_rules)
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = rs.main(["audit-hygiene", "--repo-dir", str(repo_dir), "--fail-on-findings"])
+            self.assertEqual(rc, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

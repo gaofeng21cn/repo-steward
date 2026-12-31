@@ -809,6 +809,361 @@ def _is_test_file_path(rel_path: str) -> bool:
     )
 
 
+_VENDOR_PATH_PREFIXES: tuple[str, ...] = (
+    "vendor/",
+    "third_party/",
+    "node_modules/",
+    "repos/",
+    "packaged-runtimes/",
+    ".local/",
+)
+_MILESTONE_TEST_FILENAME_RE = re.compile(
+    r"(?:^|[_.-])(?:"
+    r"phase[-_]?\d+|wave[-_]?\d+|gate[-_]?\d+|m?wp[-_]?\d+|sprint[-_]?\d+|milestone[-_]?\d+"
+    r"|pr[-_]?\d{2,}|issue[-_]?\d+|ticket[-_]?\d+|v0\d{2,}|w\d+(?:[-_.]|$)"
+    r")(?:[_.-]|$)",
+    re.IGNORECASE,
+)
+_EMPTY_NORECURSE_RE = re.compile(r"""^\s*norecursedirs\s*=\s*(?:\[\s*\]|""|'')\s*(?:#.*)?$""", re.IGNORECASE)
+_REPO_HYGIENE_SCHEMA = "opl_repo_hygiene.v1"
+
+
+def _is_vendored_path(rel_path: str) -> bool:
+    norm = rel_path.replace("\\", "/").removeprefix("./")
+    return any(norm.startswith(p) or f"/{p}" in norm for p in _VENDOR_PATH_PREFIXES)
+
+
+def _is_milestone_test_filename(rel_path: str) -> bool:
+    return bool(_MILESTONE_TEST_FILENAME_RE.search(Path(rel_path).name))
+
+
+def _is_workflow_file_path(rel_path: str) -> bool:
+    norm = rel_path.replace("\\", "/").removeprefix("./")
+    if not norm.startswith(".github/workflows/"):
+        return False
+    rest = norm[len(".github/workflows/") :]
+    return "/" not in rest and rest.endswith((".yml", ".yaml"))
+
+
+def _strip_yaml_comment_inline(line: str) -> str:
+    in_single = False
+    in_double = False
+    for idx, ch in enumerate(line):
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif ch == "#" and not in_single and not in_double:
+            return line[:idx]
+    return line
+
+
+def _evaluate_workflow_concurrency_and_triggers(raw_yaml: str) -> dict[str, Any]:
+    has_top_concurrency = False
+    top_uncond_cancel_true = False
+    top_uncond_cancel_line: int | None = None
+    has_pr = False
+    has_push = False
+    has_release = False
+    push_filtered = False
+    push_has_branches = False
+    push_has_tags = False
+    push_mentions_default = False
+    push_ignores_default = False
+
+    in_top_conc = False
+    conc_ind = 0
+    in_on = False
+    on_ind = 0
+    in_push = False
+    push_ind = 0
+    in_branches = False
+    in_branches_ignore = False
+    br_ind = 0
+
+    for line_no, raw_ln in enumerate(raw_yaml.splitlines(), start=1):
+        ln = _strip_yaml_comment_inline(raw_ln).rstrip()
+        st = ln.strip()
+        if not st:
+            continue
+        ind = len(ln) - len(ln.lstrip(" "))
+        if re.match(r"^concurrency\s*:", ln):
+            has_top_concurrency = True
+            in_top_conc = True
+            conc_ind = ind
+            continue
+        if in_top_conc:
+            if ind <= conc_ind:
+                in_top_conc = False
+            elif re.match(r"^cancel-in-progress\s*:\s*true\s*$", st, re.IGNORECASE):
+                top_uncond_cancel_true = True
+                if top_uncond_cancel_line is None:
+                    top_uncond_cancel_line = line_no
+        if re.match(r"^(?:'on'|\"on\"|on)\s*:", ln):
+            in_on = True
+            on_ind = ind
+            inl = ln.split(":", 1)[1].strip()
+            if "pull_request" in inl:
+                has_pr = True
+            if re.search(r"\bpush\b", inl):
+                has_push = True
+            if re.search(r"\brelease\b", inl):
+                has_release = True
+            continue
+        if in_on:
+            if ind <= on_ind:
+                in_on = in_push = in_branches = in_branches_ignore = False
+            elif re.match(r"^pull_request(_target)?(?:\s*:|$)", st):
+                has_pr = True
+                in_push = False
+            elif re.match(r"^release(?:\s*:|$)", st):
+                has_release = True
+                in_push = False
+            elif re.match(r"^push\s*:", st):
+                has_push = True
+                in_push = True
+                push_ind = ind
+                in_branches = in_branches_ignore = False
+                aft = st.split(":", 1)[1].strip()
+                if aft:
+                    push_filtered = True
+                    if re.search(r"\b(?:main|master)\b", aft):
+                        push_mentions_default = True
+            elif in_push:
+                if ind <= push_ind:
+                    in_push = in_branches = in_branches_ignore = False
+                elif re.match(r"^branches\s*:", st):
+                    push_filtered = push_has_branches = True
+                    in_branches, in_branches_ignore, br_ind = True, False, ind
+                    if re.search(r"\b(?:main|master)\b|\*", st.split(":", 1)[1]):
+                        push_mentions_default = True
+                elif re.match(r"^branches-ignore\s*:", st):
+                    push_filtered = True
+                    in_branches, in_branches_ignore, br_ind = False, True, ind
+                    if re.search(r"\b(?:main|master)\b", st.split(":", 1)[1]):
+                        push_ignores_default = True
+                elif re.match(r"^tags\s*:", st):
+                    push_filtered = push_has_tags = True
+                    in_branches = in_branches_ignore = False
+                elif re.match(r"^(?:tags-ignore|paths|paths-ignore)\s*:", st):
+                    push_filtered = True
+                    in_branches = in_branches_ignore = False
+                elif in_branches and ind > br_ind:
+                    if re.search(r"\b(?:main|master)\b|\*", st):
+                        push_mentions_default = True
+                elif in_branches_ignore and ind > br_ind:
+                    if re.search(r"\b(?:main|master)\b", st):
+                        push_ignores_default = True
+            elif ind <= on_ind + 2:
+                in_push = False
+
+    push_targets_default = (
+        has_push
+        and not push_ignores_default
+        and (push_mentions_default or (not push_has_branches and not push_has_tags))
+    )
+    return {
+        "has_push": has_push,
+        "has_pr": has_pr,
+        "has_release": has_release,
+        "push_filtered": push_filtered,
+        "push_targets_default": push_targets_default,
+        "has_top_concurrency": has_top_concurrency,
+        "top_uncond_cancel_true": top_uncond_cancel_true,
+        "top_uncond_cancel_line": top_uncond_cancel_line,
+    }
+
+
+def audit_repo_hygiene(repo_dir: Path, *, check_public: bool = False) -> dict[str, Any]:
+    """Audit a local git repository against opl_repo_hygiene.v1 (native Rust with Python fallback)."""
+    bin_path = _resolve_native_code_audit_bin()
+    if bin_path:
+        argv = [bin_path, "audit-hygiene", "--repo-dir", str(repo_dir)]
+        if check_public:
+            argv.append("--public")
+        try:
+            proc = subprocess.run(argv, check=False, capture_output=True, text=True, timeout=30)
+            if proc.returncode == 0 and proc.stdout.strip():
+                parsed = json.loads(proc.stdout)
+                if isinstance(parsed, dict) and parsed.get("schema") == _REPO_HYGIENE_SCHEMA:
+                    return parsed
+        except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+            pass
+    return _python_audit_repo_hygiene(repo_dir, check_public=check_public)
+
+
+def _python_audit_repo_hygiene(repo_dir: Path, *, check_public: bool = False) -> dict[str, Any]:
+    findings: list[dict[str, Any]] = []
+    ls_proc = subprocess.run(
+        ["git", "ls-files"],
+        cwd=str(repo_dir),
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    tracked = [s.strip() for s in ls_proc.stdout.splitlines() if s.strip()] if ls_proc.returncode == 0 else []
+    tracked_set = set(tracked)
+
+    md_link_re = re.compile(r"\]\(([^)\s]+)(?:\s+[^)]*)?\)")
+    secret_re = re.compile(r"(ghp_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|sk-proj-[A-Za-z0-9_-]{30,})")
+    empty_nr_ml_re = re.compile(r"""(?m)^\s*norecursedirs\s*=\s*(?:\[\s*\]|""|'')\s*(?:#.*)?$""")
+
+    top_docs_md_count = 0
+    has_docs_readme = "docs/README.md" in tracked_set
+    has_py_tests = False
+    has_conftest = False
+    wf_mentions_pytest = False
+
+    for rel in tracked:
+        if rel.startswith("docs/") and rel != "docs/README.md" and "/" not in rel[5:] and rel.endswith(".md"):
+            top_docs_md_count += 1
+        fp = repo_dir / rel
+        if not fp.is_file():
+            continue
+
+        if not _is_vendored_path(rel):
+            base_name = Path(rel).name
+            lower_base = base_name.lower()
+            if base_name == "conftest.py":
+                has_conftest = True
+            if rel.endswith(".py") and (lower_base.startswith("test_") or lower_base.endswith("_test.py")):
+                has_py_tests = True
+            if _is_test_file_path(rel) and _is_milestone_test_filename(rel):
+                findings.append(
+                    {
+                        "rule": "TEST-MILESTONE-NAMING",
+                        "file": rel,
+                        "message": "Test filename uses ephemeral milestone/wave/phase/ticket identifier instead of enduring domain contract naming",
+                    }
+                )
+
+        if _is_workflow_file_path(rel):
+            raw_wf = fp.read_text(encoding="utf-8", errors="ignore")
+            if "pytest" in raw_wf.lower():
+                wf_mentions_pytest = True
+            wf_eval = _evaluate_workflow_concurrency_and_triggers(raw_wf)
+            if (wf_eval["has_push"] or wf_eval["has_pr"]) and not wf_eval["has_top_concurrency"]:
+                findings.append(
+                    {
+                        "rule": "CI-MISSING-CONCURRENCY",
+                        "file": rel,
+                        "message": "Push/pull_request workflow lacks top-level concurrency group",
+                    }
+                )
+            if wf_eval["has_push"] and wf_eval["has_pr"] and not wf_eval["push_filtered"]:
+                findings.append(
+                    {
+                        "rule": "CI-DUPLICATE-PUSH-PR",
+                        "file": rel,
+                        "message": "Unfiltered push alongside pull_request triggers duplicate CI runs on open PR branches",
+                    }
+                )
+            if (wf_eval["push_targets_default"] or wf_eval["has_release"]) and wf_eval["top_uncond_cancel_true"]:
+                findings.append(
+                    {
+                        "rule": "CI-UNPROTECTED-MAIN-CANCEL",
+                        "file": rel,
+                        "message": "Workflow sets unconditional 'cancel-in-progress: true' on default-branch/release runs; protect main with '${{ github.ref != 'refs/heads/main' }}' or '${{ github.event_name == 'pull_request' }}'",
+                    }
+                )
+
+        if rel.endswith(".md"):
+            lines_active: list[str] = []
+            in_fence = False
+            for ln in fp.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if ln.lstrip().startswith(("```", "~~~")):
+                    in_fence = not in_fence
+                    continue
+                if not in_fence:
+                    lines_active.append(ln)
+            for m in md_link_re.finditer("\n".join(lines_active)):
+                target_clean = m.group(1).strip("<>")
+                if target_clean.startswith("file://"):
+                    findings.append(
+                        {
+                            "rule": "DOC-FILE-URI",
+                            "file": rel,
+                            "target": target_clean,
+                            "message": "Tracked Markdown link uses machine-local file:// URI",
+                        }
+                    )
+                    continue
+                if not target_clean or target_clean.startswith(("#", "mailto:", "data:")) or "://" in target_clean:
+                    continue
+                path_part = target_clean.split("#", 1)[0].split("?", 1)[0]
+                if not path_part:
+                    continue
+                resolved = (repo_dir / path_part.lstrip("/")) if path_part.startswith("/") else (fp.parent / path_part)
+                if not resolved.exists():
+                    findings.append(
+                        {
+                            "rule": "DOC-BROKEN-LINK",
+                            "file": rel,
+                            "target": path_part,
+                            "message": "Broken relative Markdown link in tracked documentation",
+                        }
+                    )
+
+        if rel in {"package.json", "opl-package.json"} and fp.stat().st_size < 2_000_000:
+            try:
+                json.loads(fp.read_text(encoding="utf-8"))
+            except ValueError as exc:
+                findings.append(
+                    {
+                        "rule": "MANIFEST-INVALID-JSON",
+                        "file": rel,
+                        "message": f"Invalid JSON manifest: {exc}",
+                    }
+                )
+
+        if check_public and not _is_test_file_path(rel) and fp.stat().st_size < 1_000_000:
+            if secret_re.search(fp.read_text(encoding="utf-8", errors="ignore")):
+                findings.append(
+                    {
+                        "rule": "SEC-PUBLIC-TOKEN",
+                        "file": rel,
+                        "message": "Potential credential token pattern detected in public tracked file",
+                    }
+                )
+
+    if top_docs_md_count >= 3 and not has_docs_readme:
+        findings.append(
+            {
+                "rule": "DOC-MISSING-INDEX",
+                "file": "docs/README.md",
+                "message": f"docs/ has {top_docs_md_count} top-level Markdown files without docs/README.md lifecycle index",
+            }
+        )
+
+    if "pyproject.toml" in tracked_set and has_py_tests and (repo_dir / "pyproject.toml").is_file():
+        pp_raw = (repo_dir / "pyproject.toml").read_text(encoding="utf-8", errors="ignore")
+        if "pytest" in pp_raw.lower() or has_conftest or wf_mentions_pytest:
+            has_nr = any(
+                cfg_name in tracked_set
+                and (repo_dir / cfg_name).is_file()
+                and "norecursedirs" in (ct := (repo_dir / cfg_name).read_text(encoding="utf-8", errors="ignore"))
+                and not empty_nr_ml_re.search(ct)
+                for cfg_name in ("pyproject.toml", "pytest.ini", "setup.cfg", "tox.ini")
+            )
+            if not has_nr:
+                findings.append(
+                    {
+                        "rule": "TEST-PYTEST-NORECURSEDIRS",
+                        "file": "pyproject.toml",
+                        "message": "Pytest repository lacks non-empty [tool.pytest.ini_options] norecursedirs guard against shadow/worktree traversal",
+                    }
+                )
+
+    return {
+        "schema": _REPO_HYGIENE_SCHEMA,
+        "ok": len(findings) == 0,
+        "tracked_files": len(tracked),
+        "findings_count": len(findings),
+        "findings": findings,
+    }
+
+
 def _is_ignorable_added_line(text: str) -> bool:
     stripped = text.strip()
     if not stripped or stripped.startswith(("#", "//", "/*", "*", '"""', "'''")):
@@ -948,10 +1303,108 @@ def _python_audit_code_review_diff(diff_text: str) -> dict[str, Any]:
         suffix = Path(path).suffix.lower()
         is_test = _is_test_file_path(path)
         if is_test:
+            if not _is_vendored_path(path) and _is_milestone_test_filename(path):
+                first_ln = fentry["hunks"][0][0][0] if (fentry["hunks"] and fentry["hunks"][0]) else 1
+                add_finding(
+                    "TEST-R2",
+                    "warning",
+                    path,
+                    first_ln,
+                    path,
+                    "Test filename uses an ephemeral milestone/wave/phase/ticket identifier instead of enduring domain contract naming (TEST-R2).",
+                )
             test_files_changed.append(path)
             for hunk in fentry["hunks"]:
                 for _ln, txt in hunk:
                     test_added_chunks.append(txt)
+            continue
+
+        if path == "pyproject.toml" or path.endswith("/pyproject.toml"):
+            added_pytest_header: tuple[int, str] | None = None
+            mentions_norecurse = False
+            flagged_empty = False
+            for hunk in fentry["hunks"]:
+                for ln, txt in hunk:
+                    st = txt.strip()
+                    if not st or st.startswith("#"):
+                        continue
+                    if "norecursedirs" in st:
+                        mentions_norecurse = True
+                        if _EMPTY_NORECURSE_RE.match(txt):
+                            flagged_empty = True
+                            add_finding(
+                                "TEST-R1",
+                                "error",
+                                path,
+                                ln,
+                                txt,
+                                "Pytest norecursedirs cannot be empty; exclude shadow/worktree directories (.local, .worktrees, repos, .venv*) (TEST-R1).",
+                            )
+                    if st.startswith("[tool.pytest.ini_options]") and added_pytest_header is None:
+                        added_pytest_header = (ln, txt)
+            if not flagged_empty and not mentions_norecurse and added_pytest_header is not None:
+                add_finding(
+                    "TEST-R1",
+                    "warning",
+                    path,
+                    added_pytest_header[0],
+                    added_pytest_header[1],
+                    "New [tool.pytest.ini_options] section lacks norecursedirs guard against shadow/worktree test traversal (TEST-R1).",
+                )
+            continue
+
+        if _is_workflow_file_path(path):
+            added_wf_lines = [(ln, txt) for hunk in fentry["hunks"] for ln, txt in hunk]
+            raw_added = "\n".join(txt for _ln, txt in added_wf_lines)
+            wf_eval = _evaluate_workflow_concurrency_and_triggers(raw_added)
+            pr_only_ctx = (
+                wf_eval["has_pr"]
+                and not wf_eval["has_push"]
+                and not wf_eval["has_release"]
+                and "push" not in raw_added
+            )
+            for ln, txt in added_wf_lines:
+                clean = _strip_yaml_comment_inline(txt).rstrip()
+                if re.match(r"^\s*cancel-in-progress\s*:\s*true\s*$", clean, re.IGNORECASE) and not pr_only_ctx:
+                    add_finding(
+                        "CI-R1",
+                        "error",
+                        path,
+                        ln,
+                        txt,
+                        "Workflow sets unconditional 'cancel-in-progress: true'; protect default-branch runs via '${{ github.ref != 'refs/heads/main' }}' or '${{ github.event_name == 'pull_request' }}' (CI-R1).",
+                    )
+            on_hit = next(
+                (
+                    (ln, txt)
+                    for ln, txt in added_wf_lines
+                    if re.match(r"^(?:'on'|\"on\"|on)\s*:", _strip_yaml_comment_inline(txt).rstrip())
+                ),
+                None,
+            )
+            if on_hit is not None:
+                if (
+                    (wf_eval["has_push"] or wf_eval["has_pr"])
+                    and not wf_eval["has_top_concurrency"]
+                    and "concurrency:" not in raw_added
+                ):
+                    add_finding(
+                        "CI-R1",
+                        "warning",
+                        path,
+                        on_hit[0],
+                        on_hit[1],
+                        "Push/pull_request workflow lacks a top-level concurrency group (CI-R1).",
+                    )
+                if wf_eval["has_push"] and wf_eval["has_pr"] and not wf_eval["push_filtered"]:
+                    add_finding(
+                        "CI-R1",
+                        "warning",
+                        path,
+                        on_hit[0],
+                        on_hit[1],
+                        "Unfiltered push alongside pull_request triggers duplicate CI runs on open PR branches (CI-R1).",
+                    )
             continue
 
         if suffix not in _CODE_FILE_SUFFIXES:
@@ -1261,6 +1714,9 @@ def _python_audit_code_review_diff(diff_text: str) -> dict[str, Any]:
         "SE-R3": 0,
         "SE-R4": 0,
         "SE-R5": 0,
+        "TEST-R1": 0,
+        "TEST-R2": 0,
+        "CI-R1": 0,
     }
     for item in findings:
         rid = str(item["rule_id"])
@@ -1727,6 +2183,20 @@ def build_parser() -> argparse.ArgumentParser:
         help="Exit with code 1 when one or more CI hygiene findings are detected",
     )
 
+    p_hyg = sub.add_parser(
+        "audit-hygiene",
+        help="run repository hygiene & test/CI regression audit (native opl-code-audit with Python fallback)",
+    )
+    add_common(p_hyg)
+    p_hyg.add_argument("--repo-dir", default=".", help="Target repository directory")
+    p_hyg.add_argument("--public", action="store_true", help="Enable public-release credential pattern guard")
+    p_hyg.add_argument("--output", default="-", help="Output path for JSON report, or '-' for stdout")
+    p_hyg.add_argument(
+        "--fail-on-findings",
+        action="store_true",
+        help="Exit with code 1 when one or more hygiene findings are detected",
+    )
+
     return root
 
 
@@ -2151,56 +2621,17 @@ def _scan_workflow_hygiene(repo_label: str, wf_path: Path) -> list[dict[str, Any
     if not has_top_permissions:
         add("missing_permissions", None, "Workflow lacks top-level permissions declaration")
 
-    # Inspect triggers under top-level `on:`
-    has_pr = False
-    has_push = False
-    push_has_filter = False
-    in_on = False
-    on_inline = ""
-    on_indent = 0
-    in_push = False
-    push_indent = 0
-    for ln in code_lines:
-        stripped = ln.strip()
-        if not stripped:
-            continue
-        indent = len(ln) - len(ln.lstrip(" "))
-        if re.match(r"^(?:'on'|\"on\"|on)\s*:", ln):
-            in_on = True
-            on_indent = indent
-            on_inline = ln.split(":", 1)[1].strip()
-            if "pull_request" in on_inline:
-                has_pr = True
-            if re.search(r"\bpush\b", on_inline):
-                has_push = True
-            continue
-        if in_on:
-            if indent <= on_indent:
-                in_on = False
-                in_push = False
-            else:
-                if re.match(r"^pull_request(_target)?\s*:", stripped):
-                    has_pr = True
-                    in_push = False
-                elif re.match(r"^push\s*:", stripped):
-                    has_push = True
-                    in_push = True
-                    push_indent = indent
-                    after = stripped.split(":", 1)[1].strip()
-                    if after:
-                        push_has_filter = True
-                elif in_push:
-                    if indent <= push_indent:
-                        in_push = False
-                    elif re.match(r"^(branches|branches-ignore|tags|tags-ignore|paths|paths-ignore)\s*:", stripped):
-                        push_has_filter = True
-                elif indent <= on_indent + 2:
-                    in_push = False
-
-    if (has_pr or has_push) and not has_top_concurrency:
+    wf_eval = _evaluate_workflow_concurrency_and_triggers(text)
+    if (wf_eval["has_pr"] or wf_eval["has_push"]) and not has_top_concurrency:
         add("missing_concurrency", None, "Push/pull_request workflow lacks top-level concurrency group")
-    if has_pr and has_push and not push_has_filter:
+    if wf_eval["has_pr"] and wf_eval["has_push"] and not wf_eval["push_filtered"]:
         add("unfiltered_push_pull_request", None, "Both push (unfiltered) and pull_request trigger duplicate runs")
+    if (wf_eval["push_targets_default"] or wf_eval["has_release"]) and wf_eval["top_uncond_cancel_true"]:
+        add(
+            "unprotected_main_concurrency",
+            wf_eval["top_uncond_cancel_line"],
+            "Workflow sets unconditional 'cancel-in-progress: true' on default-branch/release runs",
+        )
 
     # Line-level checks (tags, deprecated runners, legacy Node 24 env)
     for idx, ln in enumerate(code_lines, start=1):
@@ -2506,6 +2937,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         report = audit_ci_workflows(targets)
         write_json(report, args.output)
         if args.fail_on_findings and report["summary"]["findings_count"] > 0:
+            return 1
+        return 0
+
+    if args.command == "audit-hygiene":
+        report = audit_repo_hygiene(Path(args.repo_dir).expanduser(), check_public=bool(args.public))
+        write_json(report, args.output)
+        if args.fail_on_findings and not report.get("ok", False):
             return 1
         return 0
 

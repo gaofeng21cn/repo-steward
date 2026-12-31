@@ -1,9 +1,9 @@
 [package]
 name = "opl-code-audit"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 license = "Apache-2.0"
-description = "Scope-aware multi-language static diff auditor (SM-R1..SM-R4 & SE-R1..SE-R5) and parallel repository-standard scanner for Repo Steward"
+description = "Scope-aware multi-language static diff auditor (SM-R1..SM-R4, SE-R1..SE-R5, TEST-R1..TEST-R2, CI-R1) and parallel repository hygiene/standard scanner for Repo Steward"
 
 [dependencies]
 rayon = "1.10"

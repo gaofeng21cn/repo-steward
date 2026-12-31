@@ -1,5 +1,5 @@
 name: OPL Fast Repository Hygiene & Contract Audit
-description: Centralized lightweight composite action checking Markdown relative links, file:// URIs, docs/README.md index, and manifest JSON syntax.
+description: Centralized lightweight composite action checking Markdown links, file:// URIs, docs/README.md index, manifest JSON syntax, pytest norecursedirs, main-branch concurrency protection, and semantic test naming.
 inputs:
   repo-dir:
     description: Target repository directory
@@ -27,16 +27,160 @@ runs:
           python3 - "$TARGET_DIR" "$IS_PUBLIC" <<'PY'
         import json, re, subprocess, sys
         from pathlib import Path
+
         root = Path(sys.argv[1]).resolve()
         check_pub = sys.argv[2].lower() == "true"
-        tracked = subprocess.check_output(["git", "ls-files"], cwd=str(root), text=True).splitlines()
+        tracked = [
+            x.strip()
+            for x in subprocess.check_output(["git", "ls-files"], cwd=str(root), text=True).splitlines()
+            if x.strip()
+        ]
+        tracked_set = set(tracked)
         link_re = re.compile(r"\]\(([^)\s]+)(?:\s+[^)]*)?\)")
         sec_re = re.compile(r"(ghp_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|sk-proj-[A-Za-z0-9_-]{30,})")
+        milestone_re = re.compile(
+            r"(?i)(?:^|[_.-])(?:"
+            r"phase[-_]?\d+|wave[-_]?\d+|gate[-_]?\d+|m?wp[-_]?\d+|sprint[-_]?\d+|milestone[-_]?\d+"
+            r"|pr[-_]?\d{2,}|issue[-_]?\d+|ticket[-_]?\d+|v0\d{2,}|w\d+(?:[-_.]|$)"
+            r")(?:[_.-]|$)"
+        )
+        empty_norecurse_re = re.compile(r"(?m)^\s*norecursedirs\s*=\s*(?:\[\s*\]|\"\"|'')\s*(?:#.*)?$")
+        vendor_prefixes = ("vendor/", "third_party/", "node_modules/", "repos/", "packaged-runtimes/", ".local/")
+
+        def is_test_path(rel: str) -> bool:
+            parts = [p for p in rel.replace("\\", "/").split("/") if p]
+            if any(p.lower() in {"test", "tests", "__tests__", "spec", "specs"} or p.lower().endswith("tests") for p in parts[:-1]):
+                return True
+            name = parts[-1] if parts else ""
+            low = name.lower()
+            return low.startswith("test_") or "_test." in low or ".test." in low or ".spec." in low or name.endswith("Tests.swift")
+
+        def strip_yaml_comment(line: str) -> str:
+            in_s = in_d = False
+            for i, ch in enumerate(line):
+                if ch == "'" and not in_d:
+                    in_s = not in_s
+                elif ch == '"' and not in_s:
+                    in_d = not in_d
+                elif ch == "#" and not in_s and not in_d:
+                    return line[:i]
+            return line
+
         errors = []
+        top_docs_md = 0
+        has_docs_readme = "docs/README.md" in tracked_set
+        has_py_tests = False
+        has_conftest = False
+        wf_texts = []
+
         for rel in tracked:
+            if rel.startswith("docs/") and rel != "docs/README.md" and "/" not in rel[5:] and rel.endswith(".md"):
+                top_docs_md += 1
             fp = root / rel
             if not fp.is_file():
                 continue
+            if not rel.startswith(vendor_prefixes):
+                base = Path(rel).name
+                low = base.lower()
+                if base == "conftest.py":
+                    has_conftest = True
+                if rel.endswith(".py") and (low.startswith("test_") or low.endswith("_test.py")):
+                    has_py_tests = True
+                if is_test_path(rel) and milestone_re.search(base):
+                    errors.append(f"{rel}: [TEST-MILESTONE-NAMING] ephemeral milestone/wave/phase/ticket test filename")
+
+            if rel.startswith(".github/workflows/") and rel.endswith((".yml", ".yaml")):
+                raw_wf = fp.read_text(encoding="utf-8", errors="ignore")
+                wf_texts.append(raw_wf)
+                clines = [strip_yaml_comment(ln).rstrip() for ln in raw_wf.splitlines()]
+                has_top_conc = any(re.match(r"^concurrency\s*:", ln) for ln in clines)
+                has_pr = has_push = has_release = push_filtered = False
+                push_has_branches = push_has_tags = push_mentions_default = push_ignores_default = False
+                in_on = in_push = in_branches = in_branches_ignore = in_top_conc = False
+                on_ind = push_ind = br_ind = conc_ind = 0
+                uncond_cancel_true = False
+                for ln in clines:
+                    st = ln.strip()
+                    if not st:
+                        continue
+                    ind = len(ln) - len(ln.lstrip(" "))
+                    if re.match(r"^concurrency\s*:", ln):
+                        in_top_conc = True
+                        conc_ind = ind
+                        continue
+                    if in_top_conc:
+                        if ind <= conc_ind:
+                            in_top_conc = False
+                        elif re.match(r"^cancel-in-progress\s*:\s*true\s*$", st, re.I):
+                            uncond_cancel_true = True
+                    if re.match(r"^(?:'on'|\"on\"|on)\s*:", ln):
+                        in_on = True
+                        on_ind = ind
+                        inl = ln.split(":", 1)[1].strip()
+                        if "pull_request" in inl:
+                            has_pr = True
+                        if re.search(r"\bpush\b", inl):
+                            has_push = True
+                        if re.search(r"\brelease\b", inl):
+                            has_release = True
+                        continue
+                    if in_on:
+                        if ind <= on_ind:
+                            in_on = in_push = in_branches = in_branches_ignore = False
+                        else:
+                            if re.match(r"^pull_request(_target)?\b", st):
+                                has_pr = True
+                                in_push = False
+                            elif re.match(r"^release\b", st):
+                                has_release = True
+                                in_push = False
+                            elif re.match(r"^push\s*:", st):
+                                has_push = True
+                                in_push = True
+                                push_ind = ind
+                                in_branches = in_branches_ignore = False
+                                aft = st.split(":", 1)[1].strip()
+                                if aft:
+                                    push_filtered = True
+                                    if re.search(r"\b(main|master)\b", aft):
+                                        push_mentions_default = True
+                            elif in_push:
+                                if ind <= push_ind:
+                                    in_push = in_branches = in_branches_ignore = False
+                                elif re.match(r"^branches\s*:", st):
+                                    push_filtered = push_has_branches = True
+                                    in_branches, in_branches_ignore, br_ind = True, False, ind
+                                    if re.search(r"\b(main|master)\b|\*", st.split(":", 1)[1]):
+                                        push_mentions_default = True
+                                elif re.match(r"^branches-ignore\s*:", st):
+                                    push_filtered = True
+                                    in_branches, in_branches_ignore, br_ind = False, True, ind
+                                    if re.search(r"\b(main|master)\b", st.split(":", 1)[1]):
+                                        push_ignores_default = True
+                                elif re.match(r"^tags\s*:", st):
+                                    push_filtered = push_has_tags = True
+                                    in_branches = in_branches_ignore = False
+                                elif re.match(r"^(tags-ignore|paths|paths-ignore)\s*:", st):
+                                    push_filtered = True
+                                    in_branches = in_branches_ignore = False
+                                elif in_branches and ind > br_ind:
+                                    if re.search(r"\b(main|master)\b|\*", st):
+                                        push_mentions_default = True
+                                elif in_branches_ignore and ind > br_ind:
+                                    if re.search(r"\b(main|master)\b", st):
+                                        push_ignores_default = True
+                            elif ind <= on_ind + 2:
+                                in_push = False
+                push_targets_default = has_push and not push_ignores_default and (
+                    push_mentions_default or (not push_has_branches and not push_has_tags)
+                )
+                if (has_push or has_pr) and not has_top_conc:
+                    errors.append(f"{rel}: [CI-MISSING-CONCURRENCY] push/pull_request workflow lacks top-level concurrency")
+                if has_push and has_pr and not push_filtered:
+                    errors.append(f"{rel}: [CI-DUPLICATE-PUSH-PR] unfiltered push + pull_request triggers duplicate runs")
+                if (push_targets_default or has_release) and uncond_cancel_true:
+                    errors.append(f"{rel}: [CI-UNPROTECTED-MAIN-CANCEL] unconditional cancel-in-progress: true on main/release workflow")
+
             if rel.endswith(".md"):
                 lines, in_fence = [], False
                 for ln in fp.read_text(errors="ignore").splitlines():
@@ -45,21 +189,39 @@ runs:
                         continue
                     if not in_fence:
                         lines.append(ln)
-                for m in link_re.finditer("\\n".join(lines)):
+                for m in link_re.finditer("\n".join(lines)):
                     t = m.group(1).strip("<>")
                     if t.startswith("file://"):
-                        errors.append(f"{rel}: file:// URI {t}")
+                        errors.append(f"{rel}: [DOC-FILE-URI] file:// URI {t}")
                     elif t and not t.startswith(("#", "mailto:", "data:")) and "://" not in t:
                         p = t.split("#")[0].split("?")[0]
                         if p and not ((root / p.lstrip("/")) if p.startswith("/") else (fp.parent / p)).exists():
-                            errors.append(f"{rel}: broken link {p}")
+                            errors.append(f"{rel}: [DOC-BROKEN-LINK] broken link {p}")
             if rel in ("package.json", "opl-package.json"):
                 json.loads(fp.read_text(encoding="utf-8"))
-            if check_pub and "test" not in rel.lower() and fp.stat().st_size < 1_000_000:
+            if check_pub and not is_test_path(rel) and fp.stat().st_size < 1_000_000:
                 if sec_re.search(fp.read_text(errors="ignore")):
-                    errors.append(f"{rel}: leaked token pattern")
+                    errors.append(f"{rel}: [SEC-PUBLIC-TOKEN] leaked token pattern")
+
+        if top_docs_md >= 3 and not has_docs_readme:
+            errors.append(f"docs/README.md: [DOC-MISSING-INDEX] docs/ has {top_docs_md} top-level Markdown files without docs/README.md")
+
+        if "pyproject.toml" in tracked_set and has_py_tests and (root / "pyproject.toml").is_file():
+            pp_txt = (root / "pyproject.toml").read_text(encoding="utf-8", errors="ignore")
+            uses_pytest = ("pytest" in pp_txt.lower()) or has_conftest or any("pytest" in w.lower() for w in wf_texts)
+            if uses_pytest:
+                has_nr = False
+                for cfg_name in ("pyproject.toml", "pytest.ini", "setup.cfg", "tox.ini"):
+                    if cfg_name in tracked_set and (root / cfg_name).is_file():
+                        ct = (root / cfg_name).read_text(encoding="utf-8", errors="ignore")
+                        if "norecursedirs" in ct and not empty_norecurse_re.search(ct):
+                            has_nr = True
+                            break
+                if not has_nr:
+                    errors.append("pyproject.toml: [TEST-PYTEST-NORECURSEDIRS] missing non-empty norecursedirs guard")
+
         if errors:
-            raise SystemExit("Hygiene violations:\\n" + "\\n".join(errors))
+            raise SystemExit("Hygiene violations:\n" + "\n".join(errors))
         print(f"OK: {len(tracked)} tracked files verified.")
         PY
         fi
