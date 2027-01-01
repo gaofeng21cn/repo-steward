@@ -60,16 +60,24 @@ def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
-def run_text(argv: Sequence[str], *, max_bytes: int | None = None) -> tuple[str, bool]:
+def run_text(
+    argv: Sequence[str],
+    *,
+    max_bytes: int | None = None,
+    timeout: float = 60.0,
+) -> tuple[str, bool]:
     """Run a command without shell interpolation and return stdout plus truncation flag."""
     try:
         result = subprocess.run(
             list(argv),
             check=False,
             capture_output=True,
+            timeout=timeout,
         )
     except FileNotFoundError as exc:
         raise CommandFailure(tuple(argv), 127, "command not found") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise CommandFailure(tuple(argv), 124, "timed out") from exc
 
     stderr = result.stderr.decode("utf-8", errors="replace").strip()
     if result.returncode != 0:
@@ -83,8 +91,8 @@ def run_text(argv: Sequence[str], *, max_bytes: int | None = None) -> tuple[str,
     return raw.decode("utf-8", errors="replace").strip(), truncated
 
 
-def run_json(argv: Sequence[str]) -> Any:
-    output, _ = run_text(argv)
+def run_json(argv: Sequence[str], *, timeout: float = 60.0) -> Any:
+    output, _ = run_text(argv, timeout=timeout)
     if not output:
         return None
     try:
@@ -168,6 +176,11 @@ def load_config(config_path: str | None) -> dict[str, Any]:
     data = json.loads(chosen.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
         raise ValueError(f"Config file must contain a JSON object: {chosen}")
+    if data.get("retention_days") is not None:
+        raw_retention = data["retention_days"]
+        if isinstance(raw_retention, bool) or int(raw_retention) < 0:
+            raise ValueError("retention_days must be >= 0")
+        data["retention_days"] = int(raw_retention)
     data["_config_path"] = str(chosen)
     return data
 
@@ -1821,6 +1834,8 @@ def cleanup_audits(
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """Recoverably move all YYYYMMDD-prefixed subdirectories strictly older than retention_days."""
+    if isinstance(retention_days, bool) or retention_days < 0:
+        raise ValueError("retention_days must be >= 0")
     ref_day = today or date.today()
     cutoff = ref_day - timedelta(days=retention_days)
     moved: list[dict[str, Any]] = []
@@ -2866,7 +2881,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         audits_arg = args.audits_dir or (str(Path(state_dir).expanduser() / "audits") if state_dir else None)
         audits_dir = Path(require_arg(audits_arg, "audits_dir or state_dir")).expanduser()
         trash_dir = Path(args.trash_dir or cfg.get("trash_dir") or (Path.home() / ".Trash")).expanduser()
-        retention = args.retention_days if args.retention_days is not None else int(cfg.get("retention_days") or DEFAULT_RETENTION_DAYS)
+        raw_retention = args.retention_days if args.retention_days is not None else cfg.get("retention_days")
+        if isinstance(raw_retention, bool):
+            raise ValueError("retention_days must be >= 0")
+        retention = DEFAULT_RETENTION_DAYS if raw_retention is None else int(raw_retention)
+        if retention < 0:
+            raise ValueError("retention_days must be >= 0")
         ref_day = datetime.strptime(args.today, "%Y%m%d").date() if args.today else None
         res = cleanup_audits(audits_dir, trash_dir, retention_days=retention, today=ref_day, dry_run=args.dry_run)
         write_json(res, "-")

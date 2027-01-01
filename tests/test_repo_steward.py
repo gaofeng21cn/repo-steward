@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Offline unit tests for Repo Steward deterministic CLI."""
 
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import date, datetime, timezone
 import io
 import json
@@ -252,6 +252,75 @@ class RepoStewardTests(unittest.TestCase):
             self.assertTrue((trash / "20261117T-third-party-retrospective").is_dir())
             self.assertTrue(recent.is_dir())
             self.assertTrue(non_date.is_dir())
+
+    def test_run_text_timeout_raises_retryable_124_failure(self) -> None:
+        with self.assertRaises(rs.CommandFailure) as ctx:
+            rs.run_text([sys.executable, "-c", "import time; time.sleep(5)"], timeout=0.1)
+        self.assertEqual(ctx.exception.returncode, 124)
+        self.assertEqual(ctx.exception.stderr, "timed out")
+        self.assertTrue(rs.is_transient_failure(ctx.exception))
+        self.assertEqual(rs.error_class(ctx.exception.stderr), "transport_error")
+
+        with self.assertRaises(rs.CommandFailure) as json_ctx:
+            rs.run_json([sys.executable, "-c", "import time; time.sleep(5)"], timeout=0.1)
+        self.assertEqual(json_ctx.exception.returncode, 124)
+
+    def test_cleanup_audits_and_cli_reject_negative_retention_days(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            audits = root / "audits"
+            trash = root / "Trash"
+            today_dir = audits / "20270101T-account-patrol"
+            today_dir.mkdir(parents=True)
+            (today_dir / "data.txt").write_text("keep", encoding="utf-8")
+
+            with self.assertRaisesRegex(ValueError, "retention_days must be >= 0"):
+                rs.cleanup_audits(audits, trash, retention_days=-1, today=date(2027, 1, 1), dry_run=False)
+            self.assertTrue(today_dir.is_dir())
+
+            with self.assertRaisesRegex(ValueError, "retention_days must be >= 0"):
+                rs.main([
+                    "cleanup",
+                    "--audits-dir", str(audits),
+                    "--trash-dir", str(trash),
+                    "--retention-days", "-1",
+                    "--today", "20270101",
+                ])
+            self.assertTrue(today_dir.is_dir())
+
+            cfg_path = root / "cfg.json"
+            cfg_path.write_text(json.dumps({"retention_days": -1}), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "retention_days must be >= 0"):
+                rs.load_config(str(cfg_path))
+            err_buf = io.StringIO()
+            with redirect_stderr(err_buf):
+                rc = rs.main([
+                    "cleanup",
+                    "--config", str(cfg_path),
+                    "--audits-dir", str(audits),
+                    "--trash-dir", str(trash),
+                    "--today", "20270101",
+                ])
+            self.assertEqual(rc, 2)
+            self.assertIn("retention_days must be >= 0", err_buf.getvalue())
+            self.assertTrue(today_dir.is_dir())
+
+            zero_cfg = root / "zero.json"
+            zero_cfg.write_text(json.dumps({"retention_days": 0}), encoding="utf-8")
+            yesterday_dir = audits / "20261231T-account-patrol"
+            yesterday_dir.mkdir()
+            with redirect_stdout(io.StringIO()):
+                rc = rs.main([
+                    "cleanup",
+                    "--config", str(zero_cfg),
+                    "--audits-dir", str(audits),
+                    "--trash-dir", str(trash),
+                    "--today", "20270101",
+                    "--dry-run",
+                ])
+            self.assertEqual(rc, 0)
+            self.assertTrue(today_dir.is_dir())
+            self.assertTrue(yesterday_dir.is_dir())
 
     def test_rotate_memory_file_archives_old_sections(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
