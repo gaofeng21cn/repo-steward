@@ -824,6 +824,7 @@ def _is_test_file_path(rel_path: str) -> bool:
 
 _VENDOR_PATH_PREFIXES: tuple[str, ...] = (
     "vendor/",
+    "_vendor/",
     "third_party/",
     "node_modules/",
     "repos/",
@@ -987,6 +988,214 @@ def _evaluate_workflow_concurrency_and_triggers(raw_yaml: str) -> dict[str, Any]
     }
 
 
+def _extract_workflow_top_name(raw_yaml: str, rel_path: str) -> str:
+    for raw_ln in raw_yaml.splitlines():
+        cln = _strip_yaml_comment_inline(raw_ln).rstrip()
+        if cln.startswith("name:"):
+            val = cln.split(":", 1)[1].strip().strip("'\"")
+            if val:
+                return val
+    return rel_path
+
+
+def _workflow_has_pull_request_target(raw_yaml: str) -> bool:
+    in_on = False
+    on_ind = 0
+    for raw_ln in raw_yaml.splitlines():
+        ln = _strip_yaml_comment_inline(raw_ln).rstrip()
+        st = ln.strip()
+        if not st:
+            continue
+        ind = len(ln) - len(ln.lstrip(" "))
+        if re.match(r"^(?:'on'|\"on\"|on)\s*:", ln):
+            in_on = True
+            on_ind = ind
+            inl = ln.split(":", 1)[1].strip()
+            if re.search(r"\bpull_request_target\b", inl):
+                return True
+            continue
+        if in_on:
+            if ind <= on_ind:
+                in_on = False
+            elif re.match(r"^pull_request_target(?:\s*:|$)", st):
+                return True
+    return False
+
+
+def _extract_workflow_run_references(raw_yaml: str) -> list[str]:
+    refs: list[str] = []
+    in_on = in_wfr = in_wfr_list = False
+    on_ind = wfr_ind = wfr_list_ind = 0
+    for raw_ln in raw_yaml.splitlines():
+        ln = _strip_yaml_comment_inline(raw_ln).rstrip()
+        st = ln.strip()
+        if not st:
+            continue
+        ind = len(ln) - len(ln.lstrip(" "))
+        if re.match(r"^(?:'on'|\"on\"|on)\s*:", ln):
+            in_on = True
+            on_ind = ind
+            in_wfr = in_wfr_list = False
+            continue
+        if in_on:
+            if ind <= on_ind:
+                in_on = in_wfr = in_wfr_list = False
+                continue
+            if in_wfr:
+                if ind <= wfr_ind:
+                    in_wfr = in_wfr_list = False
+                elif st.startswith("workflows:"):
+                    aft = st.split(":", 1)[1].strip()
+                    if aft.startswith("[") and aft.endswith("]"):
+                        for item in aft[1:-1].split(","):
+                            v = item.strip().strip("'\"")
+                            if v:
+                                refs.append(v)
+                        in_wfr_list = False
+                    else:
+                        in_wfr_list = True
+                        wfr_list_ind = ind
+                    continue
+                elif in_wfr_list:
+                    if ind <= wfr_list_ind:
+                        in_wfr_list = False
+                    elif st.startswith("-"):
+                        v = st[1:].strip().strip("'\"")
+                        if v:
+                            refs.append(v)
+                        continue
+            if re.match(r"^workflow_run(?:\s*:|$)", st):
+                in_wfr = True
+                wfr_ind = ind
+                in_wfr_list = False
+    return refs
+
+
+def _is_opl_pkg_rel_repo_path(tok: str) -> bool:
+    if not tok or tok.startswith("-") or "$" in tok or "://" in tok:
+        return False
+    if tok in {"python", "python3", "node", "uv", "bash", "sh", "npx", "bun", "deno"}:
+        return False
+    if tok.startswith("./") or "/" in tok or tok.endswith((".py", ".mjs", ".js", ".ts", ".sh", ".json")):
+        norm = tok[2:] if tok.startswith("./") else tok
+        if any(norm.startswith(seg) or f"/{seg}" in norm for seg in ("dist/", "build/", "target/", ".build/")):
+            return False
+        return True
+    return False
+
+
+def _audit_opl_package_manifest(repo_dir: Path, doc: dict[str, Any], findings: list[dict[str, Any]]) -> None:
+    prov = doc.get("provides")
+    if not isinstance(prov, dict):
+        return
+    cands: list[str] = []
+    ag = prov.get("agent")
+    if isinstance(ag, dict) and isinstance(ag.get("stages_ref"), str):
+        cands.append(ag["stages_ref"])
+    if isinstance(prov.get("domain_pack_ref"), str):
+        cands.append(prov["domain_pack_ref"])
+    for sk in prov.get("skills") or []:
+        if isinstance(sk, dict) and isinstance(sk.get("path"), str):
+            cands.append(sk["path"])
+    for cb in prov.get("cli_bin") or []:
+        if isinstance(cb, dict) and isinstance(cb.get("path"), str):
+            cands.append(cb["path"])
+    ch = prov.get("contribution_handler")
+    if isinstance(ch, dict):
+        for tok in ch.get("argv") or []:
+            if isinstance(tok, str) and _is_opl_pkg_rel_repo_path(tok):
+                cands.append(tok)
+    for sp in prov.get("supplemental_profiles") or []:
+        if isinstance(sp, dict) and isinstance(sp.get("handler"), str) and _is_opl_pkg_rel_repo_path(sp["handler"]):
+            cands.append(sp["handler"])
+    for ms in prov.get("mcp_servers") or []:
+        if isinstance(ms, dict):
+            cmd = ms.get("command")
+            if isinstance(cmd, str) and _is_opl_pkg_rel_repo_path(cmd):
+                cands.append(cmd)
+            for tok in ms.get("args") or []:
+                if isinstance(tok, str) and _is_opl_pkg_rel_repo_path(tok):
+                    cands.append(tok)
+    checked_scripts: set[str] = set()
+    for raw_p in cands:
+        norm = raw_p[2:] if raw_p.startswith("./") else raw_p
+        target = repo_dir / norm
+        if not target.exists():
+            findings.append(
+                {
+                    "rule": "OPL-PKG-ENTRYPOINT-MISSING",
+                    "file": "opl-package.json",
+                    "target": raw_p,
+                    "message": f"opl-package.json entrypoint '{raw_p}' does not exist in repository",
+                }
+            )
+        elif target.is_file() and target.suffix in {".py", ".mjs", ".js", ".ts"} and norm not in checked_scripts:
+            checked_scripts.add(norm)
+            combined = target.read_text(encoding="utf-8", errors="ignore")
+            sib_kit = target.parent / "_kit.py"
+            if sib_kit.is_file():
+                combined += "\n" + sib_kit.read_text(encoding="utf-8", errors="ignore")
+            if ".ci-deps/" in combined and "_vendor" not in combined and "find_spec" not in combined:
+                findings.append(
+                    {
+                        "rule": "OPL-PKG-CI-DEPS-COUPLED",
+                        "file": norm,
+                        "message": "OPL package entrypoint references .ci-deps/ without standalone _vendor or find_spec fallback",
+                    }
+                )
+
+
+def _audit_python_except_alias_typos(rel: str, raw_py: str, findings: list[dict[str, Any]]) -> None:
+    import_line_re = re.compile(r"^\s*(?:from\s+[A-Za-z0-9_.]+\s+)?import\s+(.+)$")
+    as_pair_re = re.compile(r"\bas\s+([A-Za-z_][A-Za-z0-9_]*)\b")
+    except_line_re = re.compile(r"^\s*except\s+([^:\n#]+):")
+    dotted_ident_re = re.compile(r"\b([A-Za-z_][A-Za-z0-9_.]*)\b")
+    ident_re = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\b")
+    aliases: dict[str, str | None] = {}
+    nc_lines: list[str] = []
+    for pln in raw_py.splitlines():
+        cln = pln.split("#", 1)[0]
+        nc_lines.append(cln)
+        if import_line_re.match(cln.strip()):
+            for am in as_pair_re.finditer(cln):
+                al = am.group(1)
+                lk = al.lower()
+                aliases[lk] = None if (lk in aliases and aliases[lk] != al) else al
+    if not aliases:
+        return
+    nc_joined = "\n".join(nc_lines)
+    ident_counts: dict[str, int] = {}
+    for tok in ident_re.findall(nc_joined):
+        ident_counts[tok] = ident_counts.get(tok, 0) + 1
+    exc_roots: list[str] = []
+    for cln in nc_lines:
+        em = except_line_re.match(cln)
+        if em:
+            clause = re.sub(r"\s+as\s+[A-Za-z_][A-Za-z0-9_]*\s*$", "", em.group(1)).strip()
+            for dm in dotted_ident_re.finditer(clause):
+                rt = dm.group(1).split(".", 1)[0]
+                if rt and rt != "as":
+                    exc_roots.append(rt)
+    exc_counts: dict[str, int] = {}
+    for rt in exc_roots:
+        exc_counts[rt] = exc_counts.get(rt, 0) + 1
+    reported_roots: set[str] = set()
+    for rt in exc_roots:
+        if rt in reported_roots:
+            continue
+        imp_al = aliases.get(rt.lower())
+        if imp_al and imp_al != rt and ident_counts.get(rt, 0) <= exc_counts.get(rt, 0):
+            reported_roots.add(rt)
+            findings.append(
+                {
+                    "rule": "PY-EXCEPT-ALIAS-TYPO",
+                    "file": rel,
+                    "target": rt,
+                    "message": f"except clause references '{rt}' which differs only by case from imported alias '{imp_al}'",
+                }
+            )
+
+
 def audit_repo_hygiene(repo_dir: Path, *, check_public: bool = False) -> dict[str, Any]:
     """Audit a local git repository against opl_repo_hygiene.v1 (native Rust with Python fallback)."""
     bin_path = _resolve_native_code_audit_bin()
@@ -1022,6 +1231,11 @@ def _python_audit_repo_hygiene(repo_dir: Path, *, check_public: bool = False) ->
     secret_re = re.compile(r"(ghp_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|sk-proj-[A-Za-z0-9_-]{30,})")
     empty_nr_ml_re = re.compile(r"""(?m)^\s*norecursedirs\s*=\s*(?:\[\s*\]|""|'')\s*(?:#.*)?$""")
 
+    sibling_wf_names: set[str] = set()
+    for rel in tracked:
+        if _is_workflow_file_path(rel) and (repo_dir / rel).is_file():
+            sibling_wf_names.add(_extract_workflow_top_name((repo_dir / rel).read_text(encoding="utf-8", errors="ignore"), rel))
+
     top_docs_md_count = 0
     has_docs_readme = "docs/README.md" in tracked_set
     has_py_tests = False
@@ -1050,6 +1264,8 @@ def _python_audit_repo_hygiene(repo_dir: Path, *, check_public: bool = False) ->
                         "message": "Test filename uses ephemeral milestone/wave/phase/ticket identifier instead of enduring domain contract naming",
                     }
                 )
+            if rel.endswith(".py") and fp.stat().st_size < 500_000:
+                _audit_python_except_alias_typos(rel, fp.read_text(encoding="utf-8", errors="ignore"), findings)
 
         if _is_workflow_file_path(rel):
             raw_wf = fp.read_text(encoding="utf-8", errors="ignore")
@@ -1080,6 +1296,25 @@ def _python_audit_repo_hygiene(repo_dir: Path, *, check_public: bool = False) ->
                         "message": "Workflow sets unconditional 'cancel-in-progress: true' on default-branch/release runs; protect main with '${{ github.ref != 'refs/heads/main' }}' or '${{ github.event_name == 'pull_request' }}'",
                     }
                 )
+            if "dependabot" in Path(rel).name.lower() and _workflow_has_pull_request_target(raw_wf):
+                findings.append(
+                    {
+                        "rule": "CI-DEPENDABOT-PR-TARGET",
+                        "file": rel,
+                        "message": "Dependabot workflow uses privileged pull_request_target trigger; migrate to unprivileged workflow_run",
+                    }
+                )
+            if sibling_wf_names:
+                for ref_name in _extract_workflow_run_references(raw_wf):
+                    if ref_name not in sibling_wf_names:
+                        findings.append(
+                            {
+                                "rule": "CI-WORKFLOW-RUN-ORPHAN",
+                                "file": rel,
+                                "target": ref_name,
+                                "message": f"workflow_run references '{ref_name}' which does not match any sibling workflow name",
+                            }
+                        )
 
         if rel.endswith(".md"):
             lines_active: list[str] = []
@@ -1120,7 +1355,7 @@ def _python_audit_repo_hygiene(repo_dir: Path, *, check_public: bool = False) ->
 
         if rel in {"package.json", "opl-package.json"} and fp.stat().st_size < 2_000_000:
             try:
-                json.loads(fp.read_text(encoding="utf-8"))
+                doc = json.loads(fp.read_text(encoding="utf-8"))
             except ValueError as exc:
                 findings.append(
                     {
@@ -1129,6 +1364,9 @@ def _python_audit_repo_hygiene(repo_dir: Path, *, check_public: bool = False) ->
                         "message": f"Invalid JSON manifest: {exc}",
                     }
                 )
+            else:
+                if rel == "opl-package.json" and isinstance(doc, dict):
+                    _audit_opl_package_manifest(repo_dir, doc, findings)
 
         if check_public and not _is_test_file_path(rel) and fp.stat().st_size < 1_000_000:
             if secret_re.search(fp.read_text(encoding="utf-8", errors="ignore")):
@@ -1376,6 +1614,7 @@ def _python_audit_code_review_diff(diff_text: str) -> dict[str, Any]:
                 and not wf_eval["has_release"]
                 and "push" not in raw_added
             )
+            is_dependabot_wf = "dependabot" in path.lower()
             for ln, txt in added_wf_lines:
                 clean = _strip_yaml_comment_inline(txt).rstrip()
                 if re.match(r"^\s*cancel-in-progress\s*:\s*true\s*$", clean, re.IGNORECASE) and not pr_only_ctx:
@@ -1386,6 +1625,15 @@ def _python_audit_code_review_diff(diff_text: str) -> dict[str, Any]:
                         ln,
                         txt,
                         "Workflow sets unconditional 'cancel-in-progress: true'; protect default-branch runs via '${{ github.ref != 'refs/heads/main' }}' or '${{ github.event_name == 'pull_request' }}' (CI-R1).",
+                    )
+                if is_dependabot_wf and re.search(r"\bpull_request_target\b", clean):
+                    add_finding(
+                        "CI-R1",
+                        "error",
+                        path,
+                        ln,
+                        txt,
+                        "Dependabot workflow introduces privileged pull_request_target trigger; migrate to unprivileged workflow_run (CI-R1).",
                     )
             on_hit = next(
                 (
@@ -1592,6 +1840,22 @@ def _python_audit_code_review_diff(diff_text: str) -> dict[str, Any]:
                             txt,
                             "Swift Process.waitUntilExit() called without concurrent pipe draining or timeout guard (SE-R1).",
                         )
+            if (
+                suffix == ".swift"
+                and "AF_UNIX" in hunk_joined
+                and "listen(" in hunk_joined
+                and "SO_NOSIGPIPE" not in hunk_joined
+            ):
+                hit = next(((ln, txt) for ln, txt in active_lines if "listen(" in txt or "AF_UNIX" in txt), None)
+                if hit is not None:
+                    add_finding(
+                        "SE-R1",
+                        "warning",
+                        path,
+                        hit[0],
+                        hit[1],
+                        "Swift AF_UNIX listening socket lacks SO_NOSIGPIPE guard against EPIPE/SIGPIPE process termination (SE-R1).",
+                    )
 
             # SE-R2: Event-loop or @MainActor synchronous blocking calls
             if suffix in {".js", ".mjs", ".cjs", ".ts", ".tsx"} and not _SE_CLI_SCRIPT_PATH_RE.search(path):

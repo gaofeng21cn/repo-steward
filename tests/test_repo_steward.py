@@ -965,6 +965,93 @@ class RepoStewardTests(unittest.TestCase):
                 rc = rs.main(["audit-hygiene", "--repo-dir", str(repo_dir), "--fail-on-findings"])
             self.assertEqual(rc, 1)
 
+    def test_slimming_wave_hygiene_and_diff_guards_parity(self) -> None:
+        bad_diff = "\n".join(
+            [
+                "diff --git a/.github/workflows/dependabot-auto-merge.yml b/.github/workflows/dependabot-auto-merge.yml",
+                "new file mode 100644",
+                "--- /dev/null",
+                "+++ b/.github/workflows/dependabot-auto-merge.yml",
+                "@@ -0,0 +1,6 @@",
+                "+name: Dependabot Auto-Merge",
+                "+on:",
+                "+  pull_request_target:",
+                "+concurrency:",
+                "+  group: dep-${{ github.ref }}",
+                "+  cancel-in-progress: ${{ github.event_name == 'pull_request_target' }}",
+                "diff --git a/Sources/Bridge/AXServer.swift b/Sources/Bridge/AXServer.swift",
+                "new file mode 100644",
+                "--- /dev/null",
+                "+++ b/Sources/Bridge/AXServer.swift",
+                "@@ -0,0 +1,3 @@",
+                "+let fd = socket(AF_UNIX, SOCK_STREAM, 0)",
+                "+let rc = listen(fd, 16)",
+                "",
+            ]
+        )
+        py_diff = rs._python_audit_code_review_diff(bad_diff)
+        self.assertFalse(py_diff["ok"])
+        self.assertGreaterEqual(py_diff["summary"]["by_rule"].get("CI-R1", 0), 1)
+        self.assertEqual(py_diff["summary"]["by_rule"].get("SE-R1", 0), 1)
+
+        if rs._resolve_native_code_audit_bin() is not None:
+            nat_diff = rs.audit_code_review_diff(bad_diff)
+            self.assertFalse(nat_diff["ok"])
+            self.assertGreaterEqual(nat_diff["summary"]["by_rule"].get("CI-R1", 0), 1)
+            self.assertEqual(nat_diff["summary"]["by_rule"].get("SE-R1", 0), 1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            import subprocess
+
+            repo_dir = Path(tmp) / "sample-pkg"
+            (repo_dir / ".github" / "workflows").mkdir(parents=True)
+            (repo_dir / "tools").mkdir(parents=True)
+            subprocess.run(["git", "init", "-q"], cwd=str(repo_dir), check=True)
+            (repo_dir / ".github" / "workflows" / "verify.yml").write_text(
+                "name: Verify Assets\non:\n  push:\n    branches: [main]\n  pull_request:\nconcurrency:\n  group: ci-${{ github.ref }}\n  cancel-in-progress: ${{ github.event_name == 'pull_request' }}\njobs:\n  test:\n    runs-on: ubuntu-slim\n    steps:\n      - run: echo ok\n",
+                encoding="utf-8",
+            )
+            (repo_dir / ".github" / "workflows" / "dependabot-auto-merge.yml").write_text(
+                "name: Dependabot Auto-Merge\non:\n  pull_request_target:\n  workflow_run:\n    workflows: [\"CI\"]\n    types: [completed]\nconcurrency:\n  group: dep-${{ github.ref }}\n  cancel-in-progress: ${{ github.event_name == 'pull_request_target' }}\njobs:\n  merge:\n    runs-on: ubuntu-slim\n    steps:\n      - run: echo merge\n",
+                encoding="utf-8",
+            )
+            (repo_dir / "tools" / "query_assets.py").write_text(
+                "from pathlib import Path\nfrom urllib import error as urlerror\nfrom pkg import CmdErr as _v4_cmd_err\nROOT = Path(__file__).parents[1] / '.ci-deps/opl-autocast/runtime'\ntry:\n    pass\nexcept (_V4_cmd_err, urlerror.URLError) as exc:\n    pass\n",
+                encoding="utf-8",
+            )
+            (repo_dir / "opl-package.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": "opl.package.v2",
+                        "provides": {
+                            "skills": [{"id": "demo", "path": "./skills/missing-skill"}],
+                            "contribution_handler": {
+                                "kind": "cli",
+                                "argv": ["python3", "tools/query_assets.py", "--app-review"],
+                            },
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "add", "-A"], cwd=str(repo_dir), check=True)
+
+            expected_rules = {
+                "CI-DEPENDABOT-PR-TARGET",
+                "CI-WORKFLOW-RUN-ORPHAN",
+                "OPL-PKG-ENTRYPOINT-MISSING",
+                "OPL-PKG-CI-DEPS-COUPLED",
+                "PY-EXCEPT-ALIAS-TYPO",
+            }
+            py_hyg = rs._python_audit_repo_hygiene(repo_dir, check_public=False)
+            self.assertFalse(py_hyg["ok"])
+            self.assertEqual({f["rule"] for f in py_hyg["findings"]}, expected_rules)
+
+            if rs._resolve_native_code_audit_bin() is not None:
+                nat_hyg = rs.audit_repo_hygiene(repo_dir, check_public=False)
+                self.assertFalse(nat_hyg["ok"])
+                self.assertEqual({f["rule"] for f in nat_hyg["findings"]}, expected_rules)
+
 
 if __name__ == "__main__":
     unittest.main()
