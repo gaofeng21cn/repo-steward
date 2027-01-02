@@ -336,6 +336,7 @@ fn is_vendored_path(rel_path: &str) -> bool {
     let norm = norm.trim_start_matches("./");
     [
         "vendor/",
+        "_vendor/",
         "third_party/",
         "node_modules/",
         "repos/",
@@ -562,6 +563,371 @@ fn evaluate_workflow_concurrency_and_triggers(raw_yaml: &str) -> WorkflowConcurr
         push_targets_default,
         has_top_concurrency,
         top_uncond_cancel_true,
+    }
+}
+
+fn trim_yaml_quotes(val: &str) -> &str {
+    let t = val.trim();
+    if t.len() >= 2
+        && ((t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\'')))
+    {
+        &t[1..t.len() - 1]
+    } else {
+        t
+    }
+}
+
+fn extract_workflow_top_name(raw_yaml: &str, rel_path: &str) -> String {
+    for raw_ln in raw_yaml.lines() {
+        let clean = strip_yaml_comment(raw_ln);
+        let ln = clean.trim_end();
+        if let Some(rest) = ln.strip_prefix("name:") {
+            let name = trim_yaml_quotes(rest);
+            if !name.is_empty() {
+                return name.to_string();
+            }
+        }
+    }
+    rel_path.to_string()
+}
+
+fn workflow_has_pull_request_target(raw_yaml: &str) -> bool {
+    static TOP_ON_RE: OnceLock<Regex> = OnceLock::new();
+    static PRT_WORD_RE: OnceLock<Regex> = OnceLock::new();
+    let top_on_re = TOP_ON_RE.get_or_init(|| Regex::new(r#"^(?:'on'|"on"|on)\s*:"#).unwrap());
+    let prt_word_re =
+        PRT_WORD_RE.get_or_init(|| Regex::new(r"\bpull_request_target\b").unwrap());
+    let mut in_on = false;
+    let mut on_ind = 0usize;
+    for raw_ln in raw_yaml.lines() {
+        let clean = strip_yaml_comment(raw_ln);
+        let ln = clean.trim_end();
+        let st = ln.trim();
+        if st.is_empty() {
+            continue;
+        }
+        let ind = ln.len() - ln.trim_start_matches(' ').len();
+        if top_on_re.is_match(ln) {
+            in_on = true;
+            on_ind = ind;
+            let inline = ln.split_once(':').map(|(_, r)| r.trim()).unwrap_or("");
+            if prt_word_re.is_match(inline) {
+                return true;
+            }
+            continue;
+        }
+        if in_on {
+            if ind <= on_ind {
+                in_on = false;
+            } else if st == "pull_request_target" || st.starts_with("pull_request_target:") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn extract_workflow_run_references(raw_yaml: &str) -> Vec<String> {
+    static TOP_ON_RE: OnceLock<Regex> = OnceLock::new();
+    let top_on_re = TOP_ON_RE.get_or_init(|| Regex::new(r#"^(?:'on'|"on"|on)\s*:"#).unwrap());
+    let mut refs = Vec::new();
+    let mut in_on = false;
+    let mut on_ind = 0usize;
+    let mut in_wfr = false;
+    let mut wfr_ind = 0usize;
+    let mut in_wfr_list = false;
+    let mut wfr_list_ind = 0usize;
+
+    for raw_ln in raw_yaml.lines() {
+        let clean = strip_yaml_comment(raw_ln);
+        let ln = clean.trim_end();
+        let st = ln.trim();
+        if st.is_empty() {
+            continue;
+        }
+        let ind = ln.len() - ln.trim_start_matches(' ').len();
+        if top_on_re.is_match(ln) {
+            in_on = true;
+            on_ind = ind;
+            in_wfr = false;
+            in_wfr_list = false;
+            continue;
+        }
+        if in_on {
+            if ind <= on_ind {
+                in_on = false;
+                in_wfr = false;
+                in_wfr_list = false;
+                continue;
+            }
+            if in_wfr {
+                if ind <= wfr_ind {
+                    in_wfr = false;
+                    in_wfr_list = false;
+                } else if let Some(after_wf) = st.strip_prefix("workflows:") {
+                    let aft = after_wf.trim();
+                    if aft.starts_with('[') && aft.ends_with(']') {
+                        for item in aft[1..aft.len() - 1].split(',') {
+                            let val = trim_yaml_quotes(item);
+                            if !val.is_empty() {
+                                refs.push(val.to_string());
+                            }
+                        }
+                        in_wfr_list = false;
+                    } else {
+                        in_wfr_list = true;
+                        wfr_list_ind = ind;
+                    }
+                    continue;
+                } else if in_wfr_list {
+                    if ind <= wfr_list_ind {
+                        in_wfr_list = false;
+                    } else if let Some(item) = st.strip_prefix('-') {
+                        let val = trim_yaml_quotes(item);
+                        if !val.is_empty() {
+                            refs.push(val.to_string());
+                        }
+                        continue;
+                    }
+                }
+            }
+            if st == "workflow_run" || st.starts_with("workflow_run:") {
+                in_wfr = true;
+                wfr_ind = ind;
+                in_wfr_list = false;
+            }
+        }
+    }
+    refs
+}
+
+fn is_opl_pkg_rel_repo_path(tok: &str) -> bool {
+    if tok.is_empty() || tok.starts_with('-') || tok.contains('$') || tok.contains("://") {
+        return false;
+    }
+    if matches!(
+        tok,
+        "python" | "python3" | "node" | "uv" | "bash" | "sh" | "npx" | "bun" | "deno"
+    ) {
+        return false;
+    }
+    let looks_like_path = tok.starts_with("./")
+        || tok.contains('/')
+        || [".py", ".mjs", ".js", ".ts", ".sh", ".json"]
+            .iter()
+            .any(|ext| tok.ends_with(ext));
+    if !looks_like_path {
+        return false;
+    }
+    let norm = tok.strip_prefix("./").unwrap_or(tok);
+    !["dist/", "build/", "target/", ".build/"]
+        .iter()
+        .any(|seg| norm.starts_with(seg) || norm.contains(&format!("/{seg}")))
+}
+
+fn audit_opl_package_manifest(repo_dir: &Path, doc: &Value, findings: &mut Vec<Value>) {
+    let Some(prov) = doc.get("provides").and_then(|v| v.as_object()) else {
+        return;
+    };
+    let mut candidates: Vec<String> = Vec::new();
+    if let Some(sr) = prov
+        .get("agent")
+        .and_then(|a| a.get("stages_ref"))
+        .and_then(|v| v.as_str())
+    {
+        candidates.push(sr.to_string());
+    }
+    if let Some(dpr) = prov.get("domain_pack_ref").and_then(|v| v.as_str()) {
+        candidates.push(dpr.to_string());
+    }
+    if let Some(skills) = prov.get("skills").and_then(|v| v.as_array()) {
+        for sk in skills {
+            if let Some(p) = sk.get("path").and_then(|v| v.as_str()) {
+                candidates.push(p.to_string());
+            }
+        }
+    }
+    if let Some(bins) = prov.get("cli_bin").and_then(|v| v.as_array()) {
+        for cb in bins {
+            if let Some(p) = cb.get("path").and_then(|v| v.as_str()) {
+                candidates.push(p.to_string());
+            }
+        }
+    }
+    if let Some(argv) = prov
+        .get("contribution_handler")
+        .and_then(|c| c.get("argv"))
+        .and_then(|v| v.as_array())
+    {
+        for tok in argv.iter().filter_map(|v| v.as_str()) {
+            if is_opl_pkg_rel_repo_path(tok) {
+                candidates.push(tok.to_string());
+            }
+        }
+    }
+    if let Some(sps) = prov.get("supplemental_profiles").and_then(|v| v.as_array()) {
+        for sp in sps {
+            if let Some(h) = sp.get("handler").and_then(|v| v.as_str()) {
+                if is_opl_pkg_rel_repo_path(h) {
+                    candidates.push(h.to_string());
+                }
+            }
+        }
+    }
+    if let Some(mcps) = prov.get("mcp_servers").and_then(|v| v.as_array()) {
+        for ms in mcps {
+            if let Some(cmd) = ms.get("command").and_then(|v| v.as_str()) {
+                if is_opl_pkg_rel_repo_path(cmd) {
+                    candidates.push(cmd.to_string());
+                }
+            }
+            if let Some(args) = ms.get("args").and_then(|v| v.as_array()) {
+                for tok in args.iter().filter_map(|v| v.as_str()) {
+                    if is_opl_pkg_rel_repo_path(tok) {
+                        candidates.push(tok.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    let mut checked_scripts: HashSet<String> = HashSet::new();
+    for raw_p in candidates {
+        let norm = raw_p.strip_prefix("./").unwrap_or(&raw_p);
+        let target = repo_dir.join(norm);
+        if !target.exists() {
+            findings.push(json!({
+                "rule": "OPL-PKG-ENTRYPOINT-MISSING",
+                "file": "opl-package.json",
+                "target": raw_p,
+                "message": format!("opl-package.json entrypoint '{raw_p}' does not exist in repository")
+            }));
+        } else if target.is_file()
+            && [".py", ".mjs", ".js", ".ts"]
+                .iter()
+                .any(|ext| norm.ends_with(ext))
+            && checked_scripts.insert(norm.to_string())
+        {
+            let mut combined = fs::read_to_string(&target).unwrap_or_default();
+            if let Some(parent) = target.parent() {
+                let sib_kit = parent.join("_kit.py");
+                if sib_kit.is_file() {
+                    if let Ok(kit_raw) = fs::read_to_string(&sib_kit) {
+                        combined.push('\n');
+                        combined.push_str(&kit_raw);
+                    }
+                }
+            }
+            if combined.contains(".ci-deps/")
+                && !combined.contains("_vendor")
+                && !combined.contains("find_spec")
+            {
+                findings.push(json!({
+                    "rule": "OPL-PKG-CI-DEPS-COUPLED",
+                    "file": norm,
+                    "message": "OPL package entrypoint references .ci-deps/ without standalone _vendor or find_spec fallback"
+                }));
+            }
+        }
+    }
+}
+
+fn audit_python_except_alias_typos(rel: &str, raw_py: &str, findings: &mut Vec<Value>) {
+    static IMPORT_LINE_RE: OnceLock<Regex> = OnceLock::new();
+    static AS_PAIR_RE: OnceLock<Regex> = OnceLock::new();
+    static EXCEPT_LINE_RE: OnceLock<Regex> = OnceLock::new();
+    static TRAILING_AS_RE: OnceLock<Regex> = OnceLock::new();
+    static DOTTED_IDENT_RE: OnceLock<Regex> = OnceLock::new();
+    static IDENT_RE: OnceLock<Regex> = OnceLock::new();
+
+    let import_line_re = IMPORT_LINE_RE
+        .get_or_init(|| Regex::new(r"^\s*(?:from\s+[A-Za-z0-9_.]+\s+)?import\s+(.+)$").unwrap());
+    let as_pair_re =
+        AS_PAIR_RE.get_or_init(|| Regex::new(r"\bas\s+([A-Za-z_][A-Za-z0-9_]*)\b").unwrap());
+    let except_line_re =
+        EXCEPT_LINE_RE.get_or_init(|| Regex::new(r"^\s*except\s+([^:\n#]+):").unwrap());
+    let trailing_as_re =
+        TRAILING_AS_RE.get_or_init(|| Regex::new(r"\s+as\s+[A-Za-z_][A-Za-z0-9_]*\s*$").unwrap());
+    let dotted_ident_re =
+        DOTTED_IDENT_RE.get_or_init(|| Regex::new(r"\b([A-Za-z_][A-Za-z0-9_.]*)\b").unwrap());
+    let ident_re =
+        IDENT_RE.get_or_init(|| Regex::new(r"\b([A-Za-z_][A-Za-z0-9_]*)\b").unwrap());
+
+    let mut aliases: std::collections::HashMap<String, Option<String>> =
+        std::collections::HashMap::new();
+    let mut nc_lines: Vec<String> = Vec::new();
+    for line in raw_py.lines() {
+        let cln = line.split('#').next().unwrap_or("").to_string();
+        if import_line_re.is_match(cln.trim()) {
+            for cap in as_pair_re.captures_iter(&cln) {
+                if let Some(m) = cap.get(1) {
+                    let al = m.as_str().to_string();
+                    let lk = al.to_ascii_lowercase();
+                    match aliases.get(&lk) {
+                        Some(Some(prev)) if prev != &al => {
+                            aliases.insert(lk, None);
+                        }
+                        Some(None) => {}
+                        _ => {
+                            aliases.insert(lk, Some(al));
+                        }
+                    }
+                }
+            }
+        }
+        nc_lines.push(cln);
+    }
+    if aliases.is_empty() {
+        return;
+    }
+    let nc_joined = nc_lines.join("\n");
+    let mut ident_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    for cap in ident_re.captures_iter(&nc_joined) {
+        if let Some(m) = cap.get(1) {
+            *ident_counts.entry(m.as_str().to_string()).or_insert(0) += 1;
+        }
+    }
+    let mut exc_roots: Vec<String> = Vec::new();
+    for cln in &nc_lines {
+        if let Some(cap) = except_line_re.captures(cln) {
+            if let Some(m) = cap.get(1) {
+                let stripped = trailing_as_re.replace(m.as_str(), "");
+                for dcap in dotted_ident_re.captures_iter(stripped.trim()) {
+                    if let Some(dm) = dcap.get(1) {
+                        let root_tok = dm.as_str().split('.').next().unwrap_or("");
+                        if !root_tok.is_empty() && root_tok != "as" {
+                            exc_roots.push(root_tok.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut exc_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    for rt in &exc_roots {
+        *exc_counts.entry(rt.clone()).or_insert(0) += 1;
+    }
+    let mut reported_roots: HashSet<String> = HashSet::new();
+    for rt in exc_roots {
+        if reported_roots.contains(&rt) {
+            continue;
+        }
+        if let Some(Some(imp_al)) = aliases.get(&rt.to_ascii_lowercase()) {
+            if imp_al != &rt
+                && ident_counts.get(&rt).copied().unwrap_or(0)
+                    <= exc_counts.get(&rt).copied().unwrap_or(0)
+            {
+                reported_roots.insert(rt.clone());
+                findings.push(json!({
+                    "rule": "PY-EXCEPT-ALIAS-TYPO",
+                    "file": rel,
+                    "target": rt,
+                    "message": format!("except clause references '{}' which differs only by case from imported alias '{}'", rt, imp_al)
+                }));
+            }
+        }
     }
 }
 
@@ -872,6 +1238,10 @@ pub fn audit_code_review_diff(diff_text: &str) -> Value {
             let pr_only_context =
                 wf_eval.has_pr && !wf_eval.has_push && !wf_eval.has_release && !raw_added.contains("push");
 
+            static PRT_DIFF_RE: OnceLock<Regex> = OnceLock::new();
+            let prt_diff_re =
+                PRT_DIFF_RE.get_or_init(|| Regex::new(r"\bpull_request_target\b").unwrap());
+            let is_dependabot_wf = path.to_ascii_lowercase().contains("dependabot");
             for (ln, txt) in &added_wf_lines {
                 let clean = strip_yaml_comment(txt);
                 if cancel_true_re.is_match(clean.trim_end()) && !pr_only_context {
@@ -882,6 +1252,16 @@ pub fn audit_code_review_diff(diff_text: &str) -> Value {
                         *ln,
                         txt,
                         "Workflow sets unconditional 'cancel-in-progress: true'; protect default-branch runs via '${{ github.ref != 'refs/heads/main' }}' or '${{ github.event_name == 'pull_request' }}' (CI-R1).",
+                    );
+                }
+                if is_dependabot_wf && prt_diff_re.is_match(&clean) {
+                    add_finding(
+                        "CI-R1",
+                        "error",
+                        &path,
+                        *ln,
+                        txt,
+                        "Dependabot workflow introduces privileged pull_request_target trigger; migrate to unprivileged workflow_run (CI-R1).",
                     );
                 }
             }
@@ -1147,6 +1527,25 @@ pub fn audit_code_review_diff(diff_text: &str) -> Value {
                         *ln,
                         txt,
                         "Swift Process.waitUntilExit() called without concurrent pipe draining or timeout guard (SE-R1).",
+                    );
+                }
+            }
+            if suffix == ".swift"
+                && hunk_joined.contains("AF_UNIX")
+                && hunk_joined.contains("listen(")
+                && !hunk_joined.contains("SO_NOSIGPIPE")
+            {
+                if let Some((ln, txt)) = active_lines
+                    .iter()
+                    .find(|(_, t)| t.contains("listen(") || t.contains("AF_UNIX"))
+                {
+                    add_finding(
+                        "SE-R1",
+                        "warning",
+                        &path,
+                        *ln,
+                        txt,
+                        "Swift AF_UNIX listening socket lacks SO_NOSIGPIPE guard against EPIPE/SIGPIPE process termination (SE-R1).",
                     );
                 }
             }
@@ -1887,6 +2286,16 @@ pub fn audit_repo_hygiene(repo_dir: &Path, check_public: bool) -> Value {
     let empty_norecurse_re =
         Regex::new(r#"(?m)^\s*norecursedirs\s*=\s*(?:\[\s*\]|""|'')\s*(?:#.*)?$"#).unwrap();
 
+    let mut sibling_wf_names: HashSet<String> = HashSet::new();
+    for rel in &tracked {
+        if is_workflow_file_path(rel) {
+            let fp = repo_dir.join(rel);
+            if let Ok(raw_wf) = fs::read_to_string(&fp) {
+                sibling_wf_names.insert(extract_workflow_top_name(&raw_wf, rel));
+            }
+        }
+    }
+
     let mut top_docs_md_count = 0usize;
     let mut has_docs_readme = false;
     let mut has_py_tests = false;
@@ -1928,6 +2337,11 @@ pub fn audit_repo_hygiene(repo_dir: &Path, check_public: bool) -> Value {
                     "message": "Test filename uses ephemeral milestone/wave/phase/ticket identifier instead of enduring domain contract naming"
                 }));
             }
+            if rel.ends_with(".py") && fp.metadata().map(|m| m.len()).unwrap_or(0) < 500_000 {
+                if let Ok(raw_py) = fs::read_to_string(&fp) {
+                    audit_python_except_alias_typos(rel, &raw_py, &mut findings);
+                }
+            }
         }
 
         if is_workflow_file_path(rel) {
@@ -1958,6 +2372,32 @@ pub fn audit_repo_hygiene(repo_dir: &Path, check_public: bool) -> Value {
                         "file": rel,
                         "message": "Workflow sets unconditional 'cancel-in-progress: true' on default-branch/release runs; protect main with '${{ github.ref != 'refs/heads/main' }}' or '${{ github.event_name == 'pull_request' }}'"
                     }));
+                }
+                let wf_base_lower = Path::new(rel)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if wf_base_lower.contains("dependabot")
+                    && workflow_has_pull_request_target(&raw_wf)
+                {
+                    findings.push(json!({
+                        "rule": "CI-DEPENDABOT-PR-TARGET",
+                        "file": rel,
+                        "message": "Dependabot workflow uses privileged pull_request_target trigger; migrate to unprivileged workflow_run"
+                    }));
+                }
+                if !sibling_wf_names.is_empty() {
+                    for ref_name in extract_workflow_run_references(&raw_wf) {
+                        if !sibling_wf_names.contains(&ref_name) {
+                            findings.push(json!({
+                                "rule": "CI-WORKFLOW-RUN-ORPHAN",
+                                "file": rel,
+                                "target": ref_name,
+                                "message": format!("workflow_run references '{}' which does not match any sibling workflow name", ref_name)
+                            }));
+                        }
+                    }
                 }
             }
         }
@@ -2017,12 +2457,19 @@ pub fn audit_repo_hygiene(repo_dir: &Path, check_public: bool) -> Value {
             && fp.metadata().map(|m| m.len()).unwrap_or(0) < 2_000_000
         {
             if let Ok(raw) = fs::read_to_string(&fp) {
-                if let Err(e) = serde_json::from_str::<Value>(&raw) {
-                    findings.push(json!({
-                        "rule": "MANIFEST-INVALID-JSON",
-                        "file": rel,
-                        "message": format!("Invalid JSON manifest: {e}")
-                    }));
+                match serde_json::from_str::<Value>(&raw) {
+                    Ok(doc) => {
+                        if rel == "opl-package.json" {
+                            audit_opl_package_manifest(repo_dir, &doc, &mut findings);
+                        }
+                    }
+                    Err(e) => {
+                        findings.push(json!({
+                            "rule": "MANIFEST-INVALID-JSON",
+                            "file": rel,
+                            "message": format!("Invalid JSON manifest: {e}")
+                        }));
+                    }
                 }
             }
         }
@@ -2406,5 +2853,57 @@ new file mode 100644
 ";
         let clean_rep = audit_code_review_diff(clean_diff);
         assert_eq!(clean_rep["ok"], true, "Unexpected diff findings: {clean_rep}");
+    }
+
+    #[test]
+    fn slimming_wave_diff_and_helper_guards() {
+        let bad_diff = "\
+diff --git a/.github/workflows/dependabot-auto-merge.yml b/.github/workflows/dependabot-auto-merge.yml
+new file mode 100644
+--- /dev/null
++++ b/.github/workflows/dependabot-auto-merge.yml
+@@ -0,0 +1,8 @@
++name: Dependabot Auto-Merge
++on:
++  pull_request_target:
++concurrency:
++  group: dep-${{ github.ref }}
++  cancel-in-progress: ${{ github.event_name == 'pull_request_target' }}
+diff --git a/Sources/Bridge/AXServer.swift b/Sources/Bridge/AXServer.swift
+new file mode 100644
+--- /dev/null
++++ b/Sources/Bridge/AXServer.swift
+@@ -0,0 +1,5 @@
++let fd = socket(AF_UNIX, SOCK_STREAM, 0)
++let rc = listen(fd, 16)
+";
+        let rep = audit_code_review_diff(bad_diff);
+        assert_eq!(rep["ok"], false, "{rep}");
+        assert!(rep["summary"]["by_rule"]["CI-R1"].as_u64().unwrap() >= 1);
+        assert_eq!(rep["summary"]["by_rule"]["SE-R1"].as_u64().unwrap(), 1);
+
+        let safe_swift_diff = "\
+diff --git a/Sources/Bridge/AXServer.swift b/Sources/Bridge/AXServer.swift
+new file mode 100644
+--- /dev/null
++++ b/Sources/Bridge/AXServer.swift
+@@ -0,0 +1,6 @@
++let fd = socket(AF_UNIX, SOCK_STREAM, 0)
++var one: Int32 = 1
++_ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
++let rc = listen(fd, 16)
+";
+        let safe_rep = audit_code_review_diff(safe_swift_diff);
+        assert_eq!(safe_rep["ok"], true, "Unexpected findings on SO_NOSIGPIPE socket: {safe_rep}");
+
+        let mut py_findings = Vec::new();
+        audit_python_except_alias_typos(
+            "runtime/paper_project.py",
+            "from pkg import CmdError as _v4_cmd_err\nfrom urllib import error as urlerror\ntry:\n    pass\nexcept (_V4_cmd_err, urlerror.URLError) as exc:\n    pass\n",
+            &mut py_findings,
+        );
+        assert_eq!(py_findings.len(), 1, "{py_findings:?}");
+        assert_eq!(py_findings[0]["rule"], "PY-EXCEPT-ALIAS-TYPO");
+        assert_eq!(py_findings[0]["target"], "_V4_cmd_err");
     }
 }
